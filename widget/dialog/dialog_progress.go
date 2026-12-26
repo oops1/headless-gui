@@ -60,6 +60,11 @@ func (mb *MessageBox) ShowProgress(title, status string, onCancel func()) *Progr
 	// SetShowCloseButton — без отмены операция незакрываема; метод сразу
 	// синхронизирует видимость ✕, не дожидаясь первого Draw диалога.
 	dlg.SetShowCloseButton(onCancel != nil)
+	if onCancel == nil {
+		// Непрерываемая операция: Escape диалог не закрывает (кнопки ✕ нет,
+		// но Escape шёл мимо неё и снимал блокировку окна при идущей работе).
+		dlg.OnClosing = func() bool { return false }
+	}
 
 	lbl := base.NewLabel(status, base.ActiveTheme().LabelText)
 	lbl.FontSize = 11

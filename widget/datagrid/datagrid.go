@@ -120,6 +120,9 @@ type DataGrid struct {
 	editingRow   int
 	editingCol   int
 	editingValue string // текущее значение в редакторе
+	// editingItem — сам редактируемый элемент источника: после сброса
+	// коллекции номера строк ничего не значат, и правку находят по нему.
+	editingItem   interface{}
 	isEditing    bool
 	editCursorPos int  // позиция курсора в редакторе
 
@@ -127,6 +130,23 @@ type DataGrid struct {
 	scrollY  int
 	scrollX  int // горизонтальный скролл (для широких таблиц)
 	hoverRow int
+
+	// layoutScrollbar — была ли полоса прокрутки, когда считались ширины
+	// колонок (layoutColumns вычитает её ширину).
+	layoutScrollbar bool
+
+	// manualWidth — колонки, ширину которых пользователь задал мышью. Ресайз
+	// пишет только ActualWidth, а раскладка считает ширины из Width():
+	// перекладка из-за появившейся или пропавшей полосы прокрутки такие
+	// колонки не трогает. Полная перекладка (dirty) сбрасывает ширины, как и
+	// раньше, и список очищает.
+	manualWidth map[Column]bool
+	// starShift — сколько каждая Star-колонка на деле отдала (или получила)
+	// при последней смене полосы прокрутки, starShiftDelta — на какую дельту.
+	// Обратная смена возвращает ровно это, а не делит заново: упёршаяся в
+	// минимум колонка отдала меньше своей доли.
+	starShift      map[Column]int
+	starShiftDelta int
 
 	// notifiedScrollY — положение прокрутки, о котором уже сообщили в
 	// OnScroll: без него событие сыпалось бы на каждый клампинг.
@@ -614,12 +634,15 @@ func (dg *DataGrid) SetColumns(cols []Column) {
 	dg.mu.Lock()
 	dg.columns = cols
 	dg.dirty = true
+	// Ширины, заданные мышью, относились к прежним колонкам: полная
+	// перекладка список очистит сама, но до неё он держал бы снятые колонки.
+	dg.manualWidth, dg.starShift, dg.starShiftDelta = nil, nil, 0
 	dg.markFullDirty()
 
 	if dg.isEditing {
 		dg.isEditing = false
 		dg.editingRow, dg.editingCol = -1, -1
-		dg.editingValue, dg.editCursorPos = "", 0
+		dg.editingValue, dg.editCursorPos, dg.editingItem = "", 0, nil
 	}
 	dg.resizingCol = -1
 	if dg.focusCol >= len(cols) {
@@ -673,7 +696,7 @@ func (dg *DataGrid) SetItemsSource(oc *ObservableCollection) {
 	// Источник сменился — редактирование прежней строки бессмысленно.
 	dg.isEditing = false
 	dg.editingRow, dg.editingCol = -1, -1
-	dg.editingValue, dg.editCursorPos = "", 0
+	dg.editingValue, dg.editCursorPos, dg.editingItem = "", 0, nil
 	dg.markFullDirty()
 
 	if oc != nil {
@@ -703,7 +726,28 @@ func (dg *DataGrid) SetItemsSource(oc *ObservableCollection) {
 			// подрезает индексы под новое число строк, и после него сброшенное
 			// выделение выглядит как «его и не было».
 			had := len(dg.selectedRows) > 0 || dg.focusRow >= 0
+			// Выделение, фокус и правка хранятся номерами строк, а вставка,
+			// удаление и пересортировка двигают элементы под ними: запоминаем,
+			// на каких ЭЛЕМЕНТАХ они стояли, и после перестроения ставим
+			// обратно. Иначе удаление строки выше выделенной молча переносило
+			// выделение на соседний элемент.
+			marks := dg.captureRowMarksLocked()
 			dg.rebuildSortedIdx()
+			// Метки переставляем и тогда, когда выделение ниже сбрасывается
+			// (удалена выделенная строка): открытая правка хранится номером
+			// строки и без этого переезжала на чужую запись — commitEdit
+			// писал значение удалённой строки в соседнюю.
+			dg.restoreRowMarksLocked(marks, event)
+			if event.Action == CollectionReset && dg.isEditing && !dg.refindEditLocked() {
+				// После сброса под прежним номером стоит другой элемент, а
+				// редактируемого в коллекции больше нет: правку отменяем без
+				// записи, как правку удалённой строки. Остался (коллекцию
+				// обновили тем же набором) — правка переехала за ним.
+				dg.isEditing = false
+				dg.editingRow, dg.editingCol = -1, -1
+				dg.editingValue, dg.editCursorPos, dg.editingItem = "", 0, nil
+				dg.markFullDirty()
+			}
 			// Своё уведомление забираем с собой: общую очередь трогать
 			// нельзя — обработчик зовут из горутины, изменившей коллекцию,
 			// а в очереди лежат действия UI-потока (см.
@@ -766,6 +810,151 @@ func (dg *DataGrid) appendRowsLocked(event CollectionChangedEvent) bool {
 	return true
 }
 
+// refindEditLocked ищет редактируемый элемент в коллекции после её сброса и
+// переставляет правку на его строку; false — элемента больше нет. Сверка по
+// тождеству: равные по значению записи — разные строки. Вызывать под dg.mu.
+func (dg *DataGrid) refindEditLocked() bool {
+	if dg.editingItem == nil || dg.itemsSource == nil {
+		return false
+	}
+	for row, src := range dg.sortedIdx {
+		if src >= 0 && src < dg.itemsSource.Count() && sameItem(dg.itemsSource.Get(src), dg.editingItem) {
+			dg.editingRow = row
+			dg.markFullDirty()
+			return true
+		}
+	}
+	return false
+}
+
+// sameItem — один и тот же элемент источника. Несравнимые значения (срез,
+// карта, структура с ними) тождественными не считаются: == на них паникует.
+func sameItem(a, b interface{}) (same bool) {
+	defer func() {
+		if recover() != nil {
+			same = false
+		}
+	}()
+	return a == b
+}
+
+// rowMarks — на каких элементах источника (а не строках сетки) стоят
+// выделение, якорь, фокус и редактируемая ячейка. Номера строк сетки
+// перестают что-либо значить, как только строки сдвинулись.
+type rowMarks struct {
+	rows                int   // число строк, на котором снимок сделан
+	selected            []int // индексы источника выделенных строк
+	anchor, focus, edit int   // индексы источника; -1 — нет
+}
+
+// captureRowMarksLocked снимает rowMarks по нынешнему индексу строк. Вызывать
+// под dg.mu.
+func (dg *DataGrid) captureRowMarksLocked() (m rowMarks) {
+	src := func(row int) int {
+		if row < 0 || row >= len(dg.sortedIdx) {
+			return -1
+		}
+		return dg.sortedIdx[row]
+	}
+	m.rows = len(dg.sortedIdx)
+	m.anchor, m.focus, m.edit = src(dg.anchorRow), src(dg.focusRow), -1
+	if dg.isEditing {
+		m.edit = src(dg.editingRow)
+	}
+	for r := range dg.selectedRows {
+		if s := src(r); s >= 0 {
+			m.selected = append(m.selected, s)
+		}
+	}
+	return m
+}
+
+// restoreRowMarksLocked ставит метки на те же элементы после перестроения
+// индекса строк. event — что случилось с источником между снимком и
+// перестроением (нулевое значение с CollectionReplace — ничего: сортировка).
+//
+// Снимок, не сходящийся с событием по числу строк (коллекцию успели изменить
+// ещё раз из другой горутины), не применяется: остаются номера, уже подрезанные
+// clampStateToRows, — как было до этой функции. Вызывать под dg.mu.
+func (dg *DataGrid) restoreRowMarksLocked(m rowMarks, event CollectionChangedEvent) {
+	if len(m.selected) == 0 && m.anchor < 0 && m.focus < 0 && m.edit < 0 {
+		return
+	}
+	delta := 0
+	switch event.Action {
+	case CollectionAdd:
+		delta = event.Added()
+	case CollectionRemove:
+		delta = -1
+	case CollectionReset:
+		return
+	}
+	if m.rows+delta != len(dg.sortedIdx) {
+		return
+	}
+	// shift — где элемент источника оказался после события (-1 — удалён).
+	shift := func(s int) int {
+		switch {
+		case s < 0:
+			return -1
+		case event.Action == CollectionAdd && s >= event.Index:
+			return s + delta
+		case event.Action == CollectionRemove && s == event.Index:
+			return -1
+		case event.Action == CollectionRemove && s > event.Index:
+			return s - 1
+		}
+		return s
+	}
+	// Обратный индекс нужен только для меток: один проход по строкам.
+	want := make(map[int]int, len(m.selected)+3)
+	for _, s := range m.selected {
+		if s = shift(s); s >= 0 {
+			want[s] = -1
+		}
+	}
+	for _, s := range []int{shift(m.anchor), shift(m.focus), shift(m.edit)} {
+		if s >= 0 {
+			want[s] = -1
+		}
+	}
+	for row, s := range dg.sortedIdx {
+		if _, ok := want[s]; ok {
+			want[s] = row
+		}
+	}
+	rowOf := func(s int) int {
+		if s = shift(s); s < 0 {
+			return -1
+		}
+		if row, ok := want[s]; ok {
+			return row
+		}
+		return -1
+	}
+
+	sel := make(map[int]bool, len(m.selected))
+	for _, s := range m.selected {
+		if row := rowOf(s); row >= 0 {
+			sel[row] = true
+		}
+	}
+	dg.selectedRows = sel
+	dg.anchorRow, dg.focusRow = rowOf(m.anchor), rowOf(m.focus)
+	if dg.isEditing {
+		// Редактируемой строки больше нет — отмена без коммита, как в
+		// clampStateToRows: записывать значение уже некуда.
+		if row := rowOf(m.edit); row >= 0 {
+			dg.editingRow = row
+		} else {
+			dg.isEditing = false
+			dg.editingRow, dg.editingCol = -1, -1
+			dg.editingValue, dg.editCursorPos, dg.editingItem = "", 0, nil
+		}
+	}
+	dg.markFullDirty()
+}
+
 // hasActiveSortLocked — включена ли сортировка по какой-нибудь колонке.
 // Вызывать под dg.mu.
 func (dg *DataGrid) hasActiveSortLocked() bool {
@@ -812,7 +1001,7 @@ func (dg *DataGrid) clampStateToRows() {
 		dg.editingCol < 0 || dg.editingCol >= len(dg.columns)) {
 		dg.isEditing = false
 		dg.editingRow, dg.editingCol = -1, -1
-		dg.editingValue, dg.editCursorPos = "", 0
+		dg.editingValue, dg.editCursorPos, dg.editingItem = "", 0, nil
 	}
 	if dg.focusRow >= n {
 		dg.focusRow = n - 1
@@ -930,13 +1119,22 @@ func (dg *DataGrid) setSelectedIndex(idx int, notify bool) {
 // ─── Layout ────────────────────────────────────────────────────────────────
 
 // layoutColumns вычисляет ActualWidth для каждой колонки.
-func (dg *DataGrid) layoutColumns() {
+//
+// keepManual — перекладка под полосу прокрутки: колонки, растянутые
+// пользователем, держат свою ширину, остальные считаются заново (на деле
+// меняются только Star — им достаётся остаток).
+func (dg *DataGrid) layoutColumns(keepManual bool) {
+	if !keepManual {
+		dg.manualWidth, dg.starShift, dg.starShiftDelta = nil, nil, 0
+	}
 	if len(dg.columns) == 0 {
 		return
 	}
 
 	totalW := dg.bounds.Dx()
-	if dg.needsScrollbar() {
+	hadScrollbar := dg.layoutScrollbar
+	dg.layoutScrollbar = dg.needsScrollbar()
+	if dg.layoutScrollbar {
 		totalW -= scrollbarWidth
 	}
 
@@ -946,6 +1144,10 @@ func (dg *DataGrid) layoutColumns() {
 	totalStars := 0.0
 
 	for i, col := range dg.columns {
+		if dg.manualWidth[col] {
+			usedW += col.ActualWidth()
+			continue
+		}
 		cw := col.Width()
 		switch cw.Mode {
 		case ColumnWidthPixel:
@@ -970,11 +1172,62 @@ func (dg *DataGrid) layoutColumns() {
 	// перераспределить между теми, кто ещё может тянуться. Иначе колонка с
 	// максимумом оставляла бы после себя пустую полосу, а с минимумом —
 	// вылезала бы за правый край таблицы.
+	if keepManual && len(dg.manualWidth) > 0 {
+		// Есть ширины, заданные мышью: сумма колонок уже не равна ширине
+		// таблицы, и делить остаток заново нельзя. Size растянули со 100 до
+		// 300 при ширине 500 — Name(*) остался 400; появилась полоса
+		// прокрутки, и передел «остатка» сжимал Name до 188 на ровном месте.
+		// Star-колонки отдают или получают ровно ширину полосы.
+		delta := 0
+		switch {
+		case dg.layoutScrollbar && !hadScrollbar:
+			delta = -scrollbarWidth
+		case !dg.layoutScrollbar && hadScrollbar:
+			delta = scrollbarWidth
+		}
+		dg.shiftStarColumns(starCols, totalStars, delta)
+		return
+	}
 	remaining := totalW - usedW
 	if remaining < 0 {
 		remaining = 0
 	}
 	dg.layoutStarColumns(starCols, totalStars, remaining)
+}
+
+// shiftStarColumns меняет суммарную ширину Star-колонок на delta, деля её по
+// звёздам; ширины, не делящиеся нацело, добирает первая колонка. Границы
+// колонок соблюдаются: упёршаяся в минимум дальше не сжимается.
+//
+// Полоса прокрутки, появившись и пропав, возвращает колонкам прежние ширины:
+// обратная смена отдаёт каждой колонке ровно то, что та отдала на деле
+// (starShift), — и тогда, когда колонка упиралась в минимум.
+func (dg *DataGrid) shiftStarColumns(starCols []int, totalStars float64, delta int) {
+	if len(starCols) == 0 || totalStars <= 0 || delta == 0 {
+		return
+	}
+	if dg.starShift != nil && delta == -dg.starShiftDelta {
+		for _, i := range starCols {
+			col := dg.columns[i]
+			col.SetActualWidth(clampColumnWidth(col, col.ActualWidth()-dg.starShift[col]))
+		}
+		dg.starShift, dg.starShiftDelta = nil, 0
+		return
+	}
+	dg.starShift, dg.starShiftDelta = make(map[Column]int, len(starCols)), delta
+	rest := delta
+	parts := make([]int, len(starCols))
+	for k, i := range starCols {
+		parts[k] = int(float64(delta) * dg.columns[i].Width().Value / totalStars)
+		rest -= parts[k]
+	}
+	parts[0] += rest
+	for k, i := range starCols {
+		col := dg.columns[i]
+		was := col.ActualWidth()
+		col.SetActualWidth(clampColumnWidth(col, was+parts[k]))
+		dg.starShift[col] = col.ActualWidth() - was
+	}
 }
 
 // layoutStarColumns делит остаток между Star-колонками, соблюдая их
@@ -1280,15 +1533,24 @@ func (dg *DataGrid) sortByColumn(colIdx int) {
 				return
 			}
 			dg.mu.Lock()
-			dg.applyCurrentSort()
+			dg.sortKeepingMarksLocked()
 			dg.mu.Unlock()
 			dg.invalidateCellCache()
 		})
 		return
 	}
 
-	dg.applyCurrentSort()
+	dg.sortKeepingMarksLocked()
 	dg.invalidateCellCache()
+}
+
+// sortKeepingMarksLocked — applyCurrentSort по щелчку на заголовке: выделение,
+// фокус и правка остаются на своих элементах, а не на номерах строк, под
+// которыми после сортировки стоят другие записи. Вызывать под dg.mu.
+func (dg *DataGrid) sortKeepingMarksLocked() {
+	marks := dg.captureRowMarksLocked()
+	dg.applyCurrentSort()
+	dg.restoreRowMarksLocked(marks, CollectionChangedEvent{Action: CollectionReplace})
 }
 
 // applyCurrentSort применяет текущую сортировку.
@@ -1635,9 +1897,14 @@ func (dg *DataGrid) snapshotForDraw() (s drawSnapshot, ok bool) {
 	}
 
 	// Пересчёт ширин колонок — состояние, поэтому под локом.
+	// Полоса прокрутки появляется и исчезает от числа строк и их высоты, а не
+	// только от смены границ: место под колонки при этом меняется, и ширины,
+	// посчитанные без полосы, уводили бы последнюю колонку под неё.
 	if dg.dirty {
-		dg.layoutColumns()
+		dg.layoutColumns(false)
 		dg.dirty = false
+	} else if dg.needsScrollbar() != dg.layoutScrollbar {
+		dg.layoutColumns(true)
 	}
 
 	s.bounds = b
@@ -2201,6 +2468,11 @@ func (dg *DataGrid) OnMouseMove(x, y int) {
 		// Границы колонки соблюдаются и при ручном ресайзе: иначе заданный
 		// минимум держался бы только до первого движения мышью.
 		col.SetActualWidth(clampColumnWidth(col, dg.resizingStartW+dx))
+		if dg.manualWidth == nil {
+			dg.manualWidth = make(map[Column]bool)
+		}
+		dg.manualWidth[col] = true
+		dg.starShift, dg.starShiftDelta = nil, 0 // ширины изменились: возвращать нечего
 		dg.markFullDirty() // ширина колонки сдвигает весь контент
 		return
 	}
@@ -2440,6 +2712,7 @@ func (dg *DataGrid) beginEdit(row, col int) {
 	dg.isEditing = true
 	dg.editingRow = row
 	dg.editingCol = col
+	dg.editingItem = item
 	dg.editingValue = dg.columns[col].GetCellValue(item)
 	dg.editCursorPos = len([]rune(dg.editingValue))
 	dg.focusRow = row
@@ -2467,7 +2740,7 @@ func (dg *DataGrid) commitEdit() {
 	// (selectRow, обработка клавиш) состояние должно быть уже согласованным.
 	dg.isEditing = false
 	dg.editingRow, dg.editingCol = -1, -1
-	dg.editingValue, dg.editCursorPos = "", 0
+	dg.editingValue, dg.editCursorPos, dg.editingItem = "", 0, nil
 	dg.markRowDirty(row)
 
 	if colIdx < 0 || colIdx >= len(dg.columns) ||
@@ -2515,7 +2788,7 @@ func (dg *DataGrid) cancelEdit() {
 	dg.isEditing = false
 	dg.editingRow = -1
 	dg.editingCol = -1
-	dg.editingValue, dg.editCursorPos = "", 0
+	dg.editingValue, dg.editCursorPos, dg.editingItem = "", 0, nil
 }
 
 // ─── Keyboard ──────────────────────────────────────────────────────────────

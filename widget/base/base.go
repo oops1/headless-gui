@@ -72,6 +72,12 @@ type Base struct {
 	// границы применимости — в contentoffset.go.
 	parent atomic.Pointer[Base]
 
+	// self — виджет, в который встроен этот Base: Base своего внешнего типа
+	// не знает, а DrawMargin и Children объявляет именно он. Запоминается,
+	// когда виджет добавляют в контейнер (markChildAdded), чтобы SetVisible
+	// не искал себя среди детей родителя.
+	self atomic.Pointer[widgetRef]
+
 	// owner — владелец дерева (owner.go): привязан у корня движком
 	// (BindOwner), читается подъёмом по родителям при каждом уведомлении.
 	owner atomic.Pointer[ownerRef]
@@ -187,7 +193,11 @@ func (b *Base) AddChild(w Widget) {
 // новый ребёнок — тоже (его список мог быть записан под другим родителем).
 func (b *Base) markChildAdded(w Widget) {
 	if bp, ok := w.(baseProvider); ok {
-		bp.baseRef().drawDirty.Store(true)
+		cb := bp.baseRef()
+		cb.drawDirty.Store(true)
+		if ref := cb.self.Load(); ref == nil || ref.w != w {
+			cb.self.Store(&widgetRef{w: w})
+		}
 	}
 	b.drawDirty.Store(true)
 	b.markUp()
@@ -237,11 +247,18 @@ func (b *Base) InvalidateArea(r image.Rectangle) { b.invalidateRect(r) }
 func (b *Base) RemoveChild(w Widget) bool {
 	for i, child := range b.children {
 		if child == w {
+			// Освобождается всё, что ребёнок рисовал: поддерево и поля за его
+			// границами (тень окна, свечение) — как при вставке (InsertChildAt).
+			// По одним границам после удаления окна с тенью на экране
+			// оставалось кольцо тени.
+			area := SubtreeRect(w)
 			b.children = append(b.children[:i], b.children[i+1:]...)
+			b.children[:len(b.children)+1][len(b.children)] = nil // хвост не держит удалённого
 			ReleaseChild(b, w)
+			bumpTreeGen()
 			b.drawDirty.Store(true)
 			b.markUp()
-			b.notifyOwnedRect(screenRect(b, w.Bounds()))
+			b.notifyOwnedRect(screenRect(b, area))
 			return true
 		}
 	}
@@ -285,6 +302,64 @@ func (b *Base) SetVisible(v bool) {
 	b.hidden = !v
 	b.markDirtyAndParent() // решает родитель: рисовать ли ребёнка
 	b.Invalidate()
+	// Виджет рисует и за своими границами: поля DrawMargin (тень окна,
+	// свечение) и потомки, выходящие за него. Invalidate заявляет одни
+	// границы, и после скрытия окна с тенью кольцо тени оставалось на экране.
+	// Как при удалении ребёнка (RemoveChild), заявляется всё нарисованное —
+	// но только когда оно и правда шире границ (drawnRect).
+	if w := b.selfWidget(); w != nil {
+		if area := drawnRect(w, 0); !area.In(b.Bounds()) {
+			b.notifyOwnedRect(screenRect(b.parent.Load(), area))
+		}
+	}
+}
+
+// widgetRef — держатель интерфейса под атомарный указатель.
+type widgetRef struct{ w Widget }
+
+// selfWidget — виджет, в который встроен этот Base. Обычно он запомнен при
+// добавлении в контейнер; иначе (ребёнка вписали в обход AddChild и
+// InsertChildAt) ищется среди детей родителя, один раз. nil — корень или
+// виджет, добавленный не через Base.
+func (b *Base) selfWidget() Widget {
+	if ref := b.self.Load(); ref != nil {
+		return ref.w
+	}
+	p := b.parent.Load()
+	if p == nil {
+		return nil
+	}
+	for _, c := range p.children {
+		if bp, ok := c.(baseProvider); ok && bp.baseRef() == b {
+			b.self.Store(&widgetRef{w: c})
+			return c
+		}
+	}
+	return nil
+}
+
+// drawnRect — область, в которой поддерево w рисует, в координатах w: его
+// границы, поля DrawMargin и то же для потомков. В отличие от SubtreeRect,
+// за контейнер, сдвигающий содержимое (ScrollView), не выходит: его дети
+// заданы в координатах содержимого и отсечены его границами, так что длинное
+// содержимое прокрутки область не раздувает.
+func drawnRect(w Widget, depth int) image.Rectangle {
+	if w == nil || depth > 64 {
+		return image.Rectangle{}
+	}
+	r := w.Bounds()
+	if m, ok := w.(DrawMarginer); ok {
+		if d := m.DrawMargin(); d > 0 {
+			r = r.Inset(-d)
+		}
+	}
+	if _, ok := w.(ContentOffsetter); ok {
+		return r
+	}
+	for _, child := range w.Children() {
+		r = r.Union(drawnRect(child, depth+1))
+	}
+	return r
 }
 
 // ── ToolTip (WPF ToolTip) ───────────────────────────────────────────────────

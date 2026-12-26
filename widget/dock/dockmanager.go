@@ -506,11 +506,7 @@ func (m *DockManager) floatPane(p *DockPane, b image.Rectangle) {
 		b = p.floatBounds
 	}
 	if b.Empty() {
-		mb := m.Base.Bounds()
-		w, h := 260, 180
-		cx := (mb.Min.X + mb.Max.X) / 2
-		cy := (mb.Min.Y + mb.Max.Y) / 2
-		b = image.Rect(cx-w/2, cy-h/2, cx+w/2, cy+h/2)
+		b = m.defaultFloatBounds()
 	}
 	m.removeFromSides(p)
 	m.removeFromFloating(p)
@@ -523,6 +519,16 @@ func (m *DockManager) floatPane(p *DockPane, b image.Rectangle) {
 	m.layout()
 	m.Invalidate()
 	m.fireStateChanged(p)
+}
+
+// defaultFloatBounds — место плавающей панели, у которой своего ещё нет: по
+// центру менеджера.
+func (m *DockManager) defaultFloatBounds() image.Rectangle {
+	mb := m.Base.Bounds()
+	w, h := 260, 180
+	cx := (mb.Min.X + mb.Max.X) / 2
+	cy := (mb.Min.Y + mb.Max.Y) / 2
+	return image.Rect(cx-w/2, cy-h/2, cx+w/2, cy+h/2)
 }
 
 // pinPane возвращает p из auto-hide в пришвартованное состояние.
@@ -1888,13 +1894,34 @@ func (m *DockManager) RestoreLayout(data []byte) error {
 		return err
 	}
 	// Сбрасываем принадлежность к сторонам/плавающим; реконструируем из данных.
+	// Прежняя запоминается: по ней возвращаются на место панели, которых в
+	// раскладке нет (см. ниже).
+	oldSides, oldActive, oldFloating := m.sides, m.activePane, m.floating
 	for i := range m.sides {
 		m.sides[i] = nil
 		m.activePane[i] = nil
 	}
+	// Раскладка приходит из файла, а файл мог быть испорчен или подложен:
+	// режим стороны — только известный, долей не больше, чем панелей, и каждая
+	// в пределах [0, 1] (отрицательная означает «не задана», см. sideRatios).
 	for i := range m.stacks {
-		m.stacks[i] = DockStack(dl.Stacks[i])
-		m.splitRatios[i] = append([]float64(nil), dl.Ratios[i]...)
+		m.stacks[i] = DockStackTabs
+		if DockStack(dl.Stacks[i]) == DockStackSplit {
+			m.stacks[i] = DockStackSplit
+		}
+		ratios := dl.Ratios[i]
+		if len(ratios) > len(m.panes) {
+			ratios = ratios[:len(m.panes)]
+		}
+		m.splitRatios[i] = nil
+		for _, v := range ratios {
+			if !(v > 0) { // и NaN
+				v = 0
+			} else if v > 1 {
+				v = 1
+			}
+			m.splitRatios[i] = append(m.splitRatios[i], v)
+		}
 	}
 	m.floating = nil
 	if m.flyoutAnim != nil {
@@ -1929,23 +1956,43 @@ func (m *DockManager) RestoreLayout(data []byte) error {
 	var changes []stateChange
 
 	// Восстанавливаем панели в порядке раскладки (важно для порядка в стопке).
+	restored := make(map[*DockPane]bool, len(order))
 	for _, id := range order {
 		pj := byID[id]
 		p := m.FindPane(id)
 		if p == nil {
 			continue // неизвестный id — игнорируем
 		}
+		// Повтор id в раскладке: панель уже стоит. Второй проход вписал бы её
+		// в стопку ещё раз — два корешка на одну панель.
+		if restored[p] {
+			continue
+		}
+		// Состояние вне известных значений: запись не годится, панель остаётся
+		// как была. Раньше она получала это состояние и выпадала отовсюду —
+		// ни в стороне, ни среди плавающих, и вернуть её было нечем.
+		st := DockPaneState(pj.State)
+		if st < PaneDocked || st > PaneClosed {
+			continue
+		}
+		restored[p] = true
 		side := base.DockSide(pj.Side)
 		if !validSide(side) {
 			side = base.DockLeft
 		}
 		p.side = side
 		p.floatBounds = image.Rect(pj.Float[0], pj.Float[1], pj.Float[2], pj.Float[3])
-		st := DockPaneState(pj.State)
 		if p.state != st {
 			changes = append(changes, stateChange{p, p.state})
 		}
 		p.state = st
+		// Панель в своём окне ОС — корень другого движка и ребёнком менеджера
+		// не числится (floatPane); во всех остальных состояниях она его
+		// ребёнок — в том числе вернувшаяся из окна, как в dockPane.
+		native := st == PaneFloating && p.OnFloatNative != nil
+		if !native {
+			base.AdoptChild(&m.Base, p)
+		}
 		switch st {
 		case PaneDocked:
 			m.sides[int(side)] = append(m.sides[int(side)], p)
@@ -1957,10 +2004,40 @@ func (m *DockManager) RestoreLayout(data []byte) error {
 			m.sides[int(side)] = append(m.sides[int(side)], p)
 			p.SetVisible(false)
 		case PaneFloating:
-			m.floating = append(m.floating, p)
+			// Виджетный список плавающих — только для панелей без своего окна
+			// ОС: иначе панель рисовалась бы и в окне, и в холсте менеджера,
+			// а раскладка менеджера двигала бы корень чужого движка.
+			if !native {
+				if p.floatBounds.Empty() {
+					p.floatBounds = m.defaultFloatBounds()
+				}
+				m.floating = append(m.floating, p)
+			}
 			p.SetVisible(true)
 		case PaneClosed:
 			p.SetVisible(false)
+		}
+	}
+
+	// Панели, которых в раскладке нет (добавлены приложением позже, чем она
+	// сохранена, или запись о них негодна), остаются в прежнем состоянии — и
+	// на прежнем месте: списки сторон и плавающих выше сброшены целиком, и
+	// без этого такая панель числилась пришвартованной, но не стояла нигде.
+	for s := range oldSides {
+		for _, p := range oldSides[s] {
+			if restored[p] || !m.hasPane(p) {
+				continue
+			}
+			m.sides[s] = append(m.sides[s], p)
+			if p.state == PaneDocked && (oldActive[s] == p || m.activePane[s] == nil) &&
+				(m.activePane[s] == nil || !restored[m.activePane[s]]) {
+				m.activePane[s] = p
+			}
+		}
+	}
+	for _, p := range oldFloating {
+		if !restored[p] && m.hasPane(p) {
+			m.floating = append(m.floating, p)
 		}
 	}
 

@@ -86,26 +86,16 @@ func hasPrimaryMonitor(list []native.Monitor) bool {
 	return false
 }
 
-// x11Call отправляет запрос и читает ответ напрямую: тело ответа — 32 байта
-// заголовка плюс length*4 байт. ok=false — ошибка сервера или соединения.
+// x11Call отправляет запрос и читает ответ: 32 байта заголовка плюс length*4
+// байт. Ответ сверяется по номеру последовательности (x11Await): чужая ошибка
+// или событие на его месте раньше читались как отказ, а сам ответ оставался в
+// потоке. ok=false — ошибка сервера или соединения.
 func (w *X11Window) x11Call(req []byte) ([]byte, bool) {
-	w.x11Send(req)
-	hdr := make([]byte, 32)
-	if !w.readFull(hdr) || hdr[0] != 1 {
+	seq, ok := w.x11SendSeq(req)
+	if !ok {
 		return nil, false
 	}
-	n := int(binary.LittleEndian.Uint32(hdr[4:8])) * 4
-	if n == 0 {
-		return hdr, true
-	}
-	if n > 1<<20 { // неправдоподобный ответ — не выделяем
-		return nil, false
-	}
-	extra := make([]byte, n)
-	if !w.readFull(extra) {
-		return nil, false
-	}
-	return append(hdr, extra...), true
+	return w.x11AwaitReply(seq, x11ReplyMax)
 }
 
 // x11ExtensionMajor — major-опкод расширения (QueryExtension).

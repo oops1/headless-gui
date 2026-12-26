@@ -72,6 +72,15 @@ func (win *Window) SetShadowSource(s ShadowSource) {
 	win.shadowSrc.Store(int32(s))
 	if win.native != nil {
 		applyShadowSource(win.native, s, win.scale, false)
+		// Своя тень снимает скругление и рамку ОС, тень DWM их возвращает:
+		// корневое окно обязано узнать об этом, иначе оно остаётся без контура
+		// либо рисует свой поверх рамки ОС (вторая дуга на углах, GG-99).
+		// Поля корпуса читает отрисовка — меняем их на горутине движка.
+		if win.eng != nil {
+			win.post(win.syncSquareCorners)
+		} else {
+			win.syncSquareCorners()
+		}
 	}
 	if win.eng != nil && (win.popupHost != nil || win.childPopups != nil) {
 		declarePopupShadow(win.eng, s, win.native)

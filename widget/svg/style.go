@@ -22,6 +22,87 @@ type cssRule struct {
 // поддержаны — такое правило пропускается целиком, как и @-правила.
 type styleSheet struct {
 	rules []cssRule
+
+	// Указатели правил по самому редкому признаку селектора: правило с #id
+	// лежит только в byID, иначе с классом — в byClass по первому классу,
+	// иначе с тегом — в byTag, иначе в any. Значения — номера в rules по
+	// возрастанию. Элементу достаётся несколько правил, а не вся таблица:
+	// без этого чертёж на сотни тысяч элементов с сотнями классов сверял
+	// каждый элемент с каждым правилом.
+	byID, byClass, byTag map[string][]int
+	any                  []int
+	// work — сколько правил уже сверено с элементами; сверх maxCSSMatches
+	// таблица перестаёт действовать (см. declarationsFor).
+	work int
+}
+
+// maxCSSMatches — бюджет сверок «правило — элемент» на документ. Указатели
+// не спасают от таблицы из сотен тысяч правил на один и тот же тег: такой
+// документ остаётся без стилей, а не разбирается часами.
+const maxCSSMatches = 1 << 24
+
+// buildIndex раскладывает отсортированные правила по указателям.
+func (ss *styleSheet) buildIndex() {
+	ss.byID, ss.byClass, ss.byTag = map[string][]int{}, map[string][]int{}, map[string][]int{}
+	for i := range ss.rules {
+		r := &ss.rules[i]
+		switch {
+		case r.id != "":
+			ss.byID[r.id] = append(ss.byID[r.id], i)
+		case len(r.class) > 0:
+			ss.byClass[r.class[0]] = append(ss.byClass[r.class[0]], i)
+		case r.tag != "":
+			ss.byTag[r.tag] = append(ss.byTag[r.tag], i)
+		default:
+			ss.any = append(ss.any, i)
+		}
+	}
+}
+
+// candidates — номера правил, которые могут подойти элементу, по возрастанию
+// (то есть в порядке применения).
+func (ss *styleSheet) candidates(n *xnode) []int {
+	var lists [][]int
+	add := func(l []int) {
+		if len(l) > 0 {
+			lists = append(lists, l)
+		}
+	}
+	add(ss.any)
+	add(ss.byTag[n.XMLName.Local])
+	if id, _ := n.attr("id"); id != "" {
+		add(ss.byID[id])
+	}
+	if cl, _ := n.attr("class"); cl != "" {
+		fields := strings.Fields(cl)
+		var seen map[string]bool
+		for _, c := range fields {
+			// Повтор класса (class="a a a…") дал бы его правила по разу на
+			// каждый повтор.
+			if len(fields) > 1 {
+				if seen == nil {
+					seen = make(map[string]bool, len(fields))
+				}
+				if seen[c] {
+					continue
+				}
+				seen[c] = true
+			}
+			add(ss.byClass[c])
+		}
+	}
+	switch len(lists) {
+	case 0:
+		return nil
+	case 1:
+		return lists[0]
+	}
+	var out []int
+	for _, l := range lists {
+		out = append(out, l...)
+	}
+	sort.Ints(out)
+	return out
 }
 
 // parseStyleSheet разбирает текст всех <style> документа.
@@ -76,20 +157,32 @@ func parseStyleSheet(css string) *styleSheet {
 		}
 		return a.order < b.order
 	})
+	ss.buildIndex()
 	return ss
 }
 
+// stripCSSComments заменяет каждый комментарий пробелом (незакрытый обрывает
+// текст). Один проход с буфером: склейка строки заново на каждом комментарии
+// давала квадрат на таблице из одних комментариев.
 func stripCSSComments(s string) string {
+	i := strings.Index(s, "/*")
+	if i < 0 {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
 	for {
-		i := strings.Index(s, "/*")
-		if i < 0 {
-			return s
-		}
+		sb.WriteString(s[:i])
 		j := strings.Index(s[i+2:], "*/")
 		if j < 0 {
-			return s[:i]
+			return sb.String()
 		}
-		s = s[:i] + " " + s[i+2+j+2:]
+		sb.WriteByte(' ')
+		s = s[i+2+j+2:]
+		if i = strings.Index(s, "/*"); i < 0 {
+			sb.WriteString(s)
+			return sb.String()
+		}
 	}
 }
 
@@ -222,8 +315,12 @@ func (ss *styleSheet) declarationsFor(n *xnode) map[string]string {
 	if ss == nil {
 		return nil
 	}
+	if ss.work > maxCSSMatches {
+		return nil
+	}
 	var out map[string]string
-	for i := range ss.rules {
+	for _, i := range ss.candidates(n) {
+		ss.work++
 		r := &ss.rules[i]
 		if !r.match(n) {
 			continue

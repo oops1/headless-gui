@@ -204,7 +204,14 @@ func (d *Dialog) layoutSysButtons(r image.Rectangle) {
 		right -= dlgCloseSize + sysBtnGap
 	}
 	if d.closeBtn != nil {
-		place(d.closeBtn)
+		if d.ShowCloseButton {
+			place(d.closeBtn)
+		} else {
+			// Скрытая ✕ места не занимает: sysButtonsLeft её не считает, и
+			// «свернуть»/«развернуть» обязаны встать вплотную к краю — иначе
+			// они оказывались левее посчитанного блока, под начинкой полосы.
+			d.closeBtn.SetBounds(image.Rect(right-dlgCloseSize, top, right, top+dlgCloseSize))
+		}
 	}
 	if d.maxBtn != nil {
 		place(d.maxBtn)

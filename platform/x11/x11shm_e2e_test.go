@@ -74,7 +74,7 @@ func TestX11ShmE2E(t *testing.T) {
 		// это и есть ожидаемый негативный кейс, тест его не проваливает.
 		cleared := false
 		for i := 0; i < 40; i++ {
-			if !w.shm.busy.Load() {
+			if w.shm.busy.Load() == 0 {
 				cleared = true
 				break
 			}

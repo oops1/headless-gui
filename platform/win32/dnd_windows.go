@@ -434,10 +434,15 @@ func dataObjectFiles(dataObj uintptr) []string {
 	fe := hdropFormat()
 	var stg stgMedium
 	hr := comInvoke(dataObj, slotDataGetData, uintptr(unsafe.Pointer(&fe)), uintptr(unsafe.Pointer(&stg)))
-	if int32(hr) < 0 || stg.tymed != tymedHGlobal || stg.data == 0 {
+	if int32(hr) < 0 {
 		return nil
 	}
+	// Среда после успешного GetData — наша, какой бы она ни вышла: источник,
+	// отдавший не HGLOBAL (просили его), иначе оставил бы её без хозяина.
 	defer procReleaseStgMedium.Call(uintptr(unsafe.Pointer(&stg)))
+	if stg.tymed != tymedHGlobal || stg.data == 0 {
+		return nil
+	}
 	// HGLOBAL с блоком DROPFILES — это и есть HDROP: DragQueryFileW читает его
 	// напрямую (так же, как из WM_DROPFILES).
 	return hdropPaths(stg.data)
@@ -556,14 +561,24 @@ func dndTargetDrop(this, dataObj, keys, pt, pdwEffect uintptr) uintptr {
 
 // ─── IDataObject (источник: список файлов) ───────────────────────────────────
 
-// newGlobalCopy копирует b в HGLOBAL (GMEM_MOVEABLE). 0 — не хватило памяти.
+// globalLock — GlobalLock; переменная, чтобы тест мог изобразить отказ.
+var globalLock = func(h uintptr) uintptr {
+	p, _, _ := procGlobalLock.Call(h)
+	return p
+}
+
+// newGlobalCopy копирует b в HGLOBAL (GMEM_MOVEABLE). 0 — не хватило памяти
+// или блок не удалось закрепить.
 func newGlobalCopy(b []byte) uintptr {
 	h, _, _ := procGlobalAlloc.Call(gmemMoveableDnd, uintptr(len(b)))
 	if h == 0 {
 		return 0
 	}
-	p, _, _ := procGlobalLock.Call(h)
+	p := globalLock(h)
 	if p == 0 {
+		// Блок ещё наш (получателю он уходит только при успехе): без
+		// GlobalFree он оставался в куче процесса на каждый такой отказ.
+		procGlobalFree.Call(h)
 		return 0
 	}
 	copy(unsafe.Slice(ptrAt[byte](p), len(b)), b)

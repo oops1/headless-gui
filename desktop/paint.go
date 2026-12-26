@@ -384,13 +384,23 @@ func Elide(ctx widget.DrawContext, text string, s *theme.Style, maxW int) string
 	}
 	const ellipsis = "…"
 	runes := []rune(text)
-	// Отрезаем с конца по руне, пока строка с многоточием не влезет.
-	for n := len(runes) - 1; n > 0; n-- {
-		if MeasureText(ctx, string(runes[:n])+ellipsis, s) <= maxW {
-			return string(runes[:n]) + ellipsis
+	// Самое длинное начало, которое влезает вместе с многоточием, ищется
+	// делением пополам: Elide зовут на каждую подпись в каждом кадре, а отрезать
+	// по руне с конца — это замер на руну (заголовок в двести рун — тысяча
+	// выделений и миллисекунда на одну кнопку).
+	lo, hi := 0, len(runes)-1
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if MeasureText(ctx, string(runes[:mid])+ellipsis, s) <= maxW {
+			lo = mid
+		} else {
+			hi = mid - 1
 		}
 	}
-	return ""
+	if lo == 0 {
+		return ""
+	}
+	return string(runes[:lo]) + ellipsis
 }
 
 // MeasureText возвращает ширину строки шрифтом стиля.

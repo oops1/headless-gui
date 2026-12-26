@@ -80,6 +80,6 @@ func (w *X11Window) applyInitialState() {
 	}
 	w.x11ChangeProperty(w.wid, w.atomNetWMState, 4 /*ATOM*/, 32, x11AtomList(atoms...))
 	if maximize {
-		w.maximized = true
+		w.maximized.Store(true)
 	}
 }

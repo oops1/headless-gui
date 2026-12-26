@@ -126,9 +126,11 @@ func (s *Server) validInput(ev *inputEvent) bool {
 	case "pg":
 		return true
 	case "mm", "wh":
-		return ev.X >= 0 && ev.Y >= 0 && ev.X <= s.w && ev.Y <= s.h
+		w, h := s.size()
+		return ev.X >= 0 && ev.Y >= 0 && ev.X <= w && ev.Y <= h
 	case "mb":
-		return ev.X >= 0 && ev.Y >= 0 && ev.X <= s.w && ev.Y <= s.h &&
+		w, h := s.size()
+		return ev.X >= 0 && ev.Y >= 0 && ev.X <= w && ev.Y <= h &&
 			ev.B >= int(widget.MouseLeft) && ev.B <= int(widget.MouseMiddle)
 	case "kd", "ku":
 		return ev.C >= 0 && ev.C <= maxKeyCode && ev.R >= 0 && ev.R <= maxRune

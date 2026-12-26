@@ -35,7 +35,10 @@ func (t svgTextBridge) Outline(spec svg.FontSpec, size float64, text string) ([]
 	if t.e == nil || size <= 0 || text == "" {
 		return nil, 0, false
 	}
-	c := t.e.canvas
+	c := t.e.canvasRef.Load() // как измерители текста: холст меняют SetScale и SetResolution
+	if c == nil {
+		return nil, 0, false
+	}
 	primary := c.FontForCSS(spec.Families, spec.Weight, spec.Italic)
 	if primary == nil || primary.TTF == nil {
 		return nil, 0, false

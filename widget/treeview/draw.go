@@ -31,7 +31,8 @@ func (tv *TreeView) Draw(ctx DrawContextBridge) {
 	ctx.SetClip(b)
 	defer ctx.ClearClip()
 
-	flat := tv.visibleNodes()
+	// Без рассылки событий выделения: кадр идёт под замком кадра движка.
+	flat := tv.visibleNodesQuiet()
 	contentW := tv.contentWidth()
 
 	// Вычисляем диапазон видимых строк (виртуализация)

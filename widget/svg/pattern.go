@@ -66,7 +66,7 @@ func (b *builder) patternChain(n *xnode) []*xnode {
 // координатах) и состоянием st. nil — узор ничего не рисует (вырожденная
 // плитка, нет габаритов, цикл).
 func (b *builder) patternFor(n *xnode, st inherited, contours []Contour) *Pattern {
-	if b.shared.activeRef[n] || b.clipMode {
+	if b.shared.activeRef[n] || b.clipMode || len(b.shared.activeRef) >= maxRefDepth {
 		return nil
 	}
 	chain := b.patternChain(n)
@@ -100,6 +100,9 @@ func (b *builder) patternFor(n *xnode, st inherited, contours []Contour) *Patter
 	key := patKey{n: n, m: st.transform, bb: bb.key()}
 	if p, ok := b.shared.pats[key]; ok {
 		return p
+	}
+	if !b.shared.refBuild() {
+		return nil
 	}
 
 	geom := func(name string, size, bbOff, bbSize float64) float64 {
@@ -215,6 +218,12 @@ func (c *rctx) tile(p *Pattern) *patTile {
 	}
 	var t *patTile
 	defer func() { c.tiles[p] = t }()
+	// Плитка вложенного узора растрируется своим rctx со своим списком
+	// плиток: узоры, ссылающиеся друг на друга «каждый на всех следующих»,
+	// без общего бюджета растрировались 2^N раз.
+	if !c.spend() {
+		return nil
+	}
 
 	// Масштаб единица узора → пиксель устройства.
 	vb2dev := Matrix{A: c.s, D: c.s, E: c.tx, F: c.ty}
@@ -244,7 +253,7 @@ func (c *rctx) tile(p *Pattern) *patTile {
 	img := image.NewRGBA(image.Rect(0, 0, iw, ih))
 	sub := &rctx{
 		w: iw, h: ih, s: (kx + ky) / 2,
-		current: c.current, tint: c.tint, opts: c.opts, div: 1,
+		current: c.current, tint: c.tint, opts: c.opts, div: 1, bud: c.bud,
 		mapPt: func(pt Point) (float32, float32) {
 			return float32(pt.X * kx), float32(pt.Y * ky)
 		},

@@ -20,12 +20,19 @@ type FakeField struct {
 	textColor   color.RGBA
 	background  color.RGBA
 	onChange    func(string)
+	// Sets — сколько раз в поле записали текст: запись сбивает каретку
+	// настоящего поля, и привязка не должна делать её без нужды.
+	Sets int
+	// Focused — в поле сейчас набирают.
+	Focused bool
 }
+
+func (f *FakeField) IsFocused() bool { return f.Focused }
 
 func (f *FakeField) Draw(ctx base.DrawContext)        { f.DrawChildren(ctx) }
 func (f *FakeField) ApplyTheme(*base.Theme)           {}
 func (f *FakeField) GetText() string                  { return f.text }
-func (f *FakeField) SetText(s string)                 { f.text = s }
+func (f *FakeField) SetText(s string)                 { f.text = s; f.Sets++ }
 func (f *FakeField) SetPlaceholder(s string)          { f.Placeholder = s }
 func (f *FakeField) SetTextColor(c color.RGBA)        { f.textColor = c }
 func (f *FakeField) SetBackgroundColor(c color.RGBA)  { f.background = c }

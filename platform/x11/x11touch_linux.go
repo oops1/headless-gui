@@ -100,63 +100,30 @@ func (w *X11Window) SetOnTouch(fn func(ev base.TouchEvent)) {
 // отличить от них, а выбросить их — потерять ввод. Ответ возвращается целиком, с
 // хвостом. ok=false — запрос отвергнут ошибкой или соединение оборвано.
 func (w *X11Window) x11Reply(req []byte) (reply []byte, ok bool) {
-	w.x11Send(req)
-	hdr := make([]byte, 32)
-	for i := 0; i < 4096; i++ { // предохранитель от бесконечного цикла
-		if !w.readFull(hdr) {
-			return nil, false
-		}
-		switch hdr[0] {
-		case 1:
-			extra := int(binary.LittleEndian.Uint32(hdr[4:8])) * 4
-			if extra == 0 {
-				return hdr, true
-			}
-			if extra > maxGenericEventBytes {
-				w.x11Discard(extra)
-				return nil, false
-			}
-			full := make([]byte, 32+extra)
-			copy(full, hdr)
-			if !w.readFull(full[32:]) {
-				return nil, false
-			}
-			return full, true
-		case 0:
-			return nil, false // запрос отвергнут
-		default:
-			if full, ok := w.x11CompleteEvent(hdr); ok && full != nil {
-				w.handleX11Event(full)
-			}
-		}
+	seq, ok := w.x11SendSeq(req)
+	if !ok {
+		return nil, false
 	}
-	return nil, false
+	return w.x11AwaitReply(seq, maxGenericEventBytes)
 }
 
-// x11SyncCheck проверяет, что только что отправленный запрос без ответа
-// (XISelectEvents) не отвергнут: шлёт GetInputFocus и читает до его ответа, а
-// ошибка, пришедшая раньше, относится к предшествующему запросу. Событий не
-// теряет (см. x11Reply).
-func (w *X11Window) x11SyncCheck() bool {
-	w.x11Send(x11GetInputFocusRequest())
-	hdr := make([]byte, 32)
-	failed := false
-	for i := 0; i < 4096; i++ {
-		if !w.readFull(hdr) {
-			return false
-		}
-		switch hdr[0] {
-		case 1:
-			return !failed
-		case 0:
-			failed = true
-		default:
-			if full, ok := w.x11CompleteEvent(hdr); ok && full != nil {
-				w.handleX11Event(full)
-			}
-		}
+// x11SyncCheck проверяет, что запросы без ответа (XISelectEvents), отправленные
+// после x11SyncBegin, не отвергнуты: шлёт GetInputFocus и читает до его ответа.
+// first — номер первого проверяемого запроса (его вернул x11SyncBegin); отказом
+// считается ошибка запроса с номером от first до номера GetInputFocus. Прочесть
+// её может и вложенное ожидание — обработчик события, пришедшего раньше ответа,
+// сам спрашивает сервер, — поэтому ошибки ищутся в общей записи окна
+// (x11NoteStrayError), а не среди прочитанных здесь. Событий не теряет (см.
+// x11Reply).
+func (w *X11Window) x11SyncCheck(first uint16) bool {
+	seq, ok := w.x11SendSeq(x11GetInputFocusRequest())
+	if !ok {
+		w.x11SyncEnd(first, first)
+		return false
 	}
-	return false
+	_, ok = w.x11Await(seq, x11ReplyMax)
+	failed := w.x11SyncEnd(first, seq)
+	return ok && !failed
 }
 
 // x11InitTouch согласует XInput 2.2 и подписывает окно на касания. Вызывается из
@@ -186,10 +153,11 @@ func (w *X11Window) x11InitTouch() {
 		return // сервер не знает XI 2.2: касаний нет
 	}
 
+	first := w.x11SyncBegin()
 	w.x11Send(xiSelectEventsRequest(major, w.wid, xiAllMasterDevices, xiTouchEventMask()))
 	// XISelectEvents ответа не даёт, а отказ приходит ошибкой — проверяем её
 	// тем же приёмом, что и ShmAttach.
-	if !w.x11SyncCheck() {
+	if !w.x11SyncCheck(first) {
 		return
 	}
 	w.touch.opcode.Store(uint32(major))
@@ -236,6 +204,13 @@ func (w *X11Window) x11LoadTouchAxes(xiOpcode byte, withAtoms bool) {
 // (nil, true) — событие отброшено как неправдоподобное; (nil, false) — соединение
 // оборвано.
 func (w *X11Window) x11CompleteEvent(pkt []byte) ([]byte, bool) {
+	if pkt[0] == 1 {
+		// Ответ, которого уже никто не ждёт (ожидание сдалось раньше, чем он
+		// пришёл, либо запрос слали ради самого факта ответа). Хвост
+		// выбрасываем: иначе он разобрался бы как поток событий.
+		w.x11Discard(x11ReplyExtra(pkt))
+		return nil, true
+	}
 	if pkt[0]&0x7F != x11GenericEvent {
 		return pkt, true
 	}

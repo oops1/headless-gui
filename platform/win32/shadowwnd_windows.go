@@ -107,7 +107,7 @@ func (w *Win32Window) engineShadowOnly() bool {
 // wantsOwnShadow — окну нужна своя тень сейчас: источник её допускает, DWM
 // тени не даёт (или выбран движок), а окно видимо в обычном состоянии.
 func (w *Win32Window) wantsOwnShadow() bool {
-	if w.hwnd == 0 || w.isPopup || w.style.borderless.Load() || w.maximized || w.fs.on.Load() {
+	if w.hwnd == 0 || w.isPopup || w.style.borderless.Load() || w.maximized.Load() || w.fs.on.Load() {
 		return false
 	}
 	switch w.shadowSrc.Load() {
@@ -213,7 +213,7 @@ func (w *Win32Window) updateShadowWnd() {
 	m := shadowMargin(sp)
 	radius := 0
 	if w.RoundsCorners() {
-		radius = w.cornerRadius
+		radius = int(w.cornerRadius.Load())
 	}
 	size := wr.Size()
 	if s.bits == nil || s.drawnSize != size || s.drawnSpec != sp || s.drawnR != radius {

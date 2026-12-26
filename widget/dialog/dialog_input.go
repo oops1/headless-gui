@@ -137,6 +137,9 @@ func (mb *MessageBox) ShowInputWidth(title, label, initial string, validate func
 	// CancelAction сообщает результат отмены).
 	dlg.DefaultAction = id.confirm
 	dlg.CancelAction = func() {
+		// Сначала закрыть, потом отвечать (см. MessageBox): обработчик может
+		// показать следующий диалог.
+		mb.eng.CloseModal(dlg)
 		if onResult != nil {
 			onResult("", false)
 		}

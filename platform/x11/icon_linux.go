@@ -34,9 +34,6 @@ func (w *X11Window) SetIcon(icons []image.Image) error {
 		return nil
 	}
 	if w.atomNetWMIcon == 0 {
-		w.atomNetWMIcon = w.x11InternAtom("_NET_WM_ICON")
-	}
-	if w.atomNetWMIcon == 0 {
 		return native.ErrIconUnsupported
 	}
 	w.x11ChangeProperty(w.wid, w.atomNetWMIcon, atomCardinal, 32, native.NetWMIconData(icons))

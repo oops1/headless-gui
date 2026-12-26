@@ -6,6 +6,7 @@ package text
 import (
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Встроенные имена шрифтов для жирного, курсива и моноширинного
@@ -41,6 +42,41 @@ func FontFace(family string, weight int, italic bool) string {
 	if (weight == 0 || weight == fontWeightRegular) && !italic {
 		return family
 	}
+	// Имя собирают на каждую строку текста в каждом кадре (темы с полужирными
+	// подписями), а разных начертаний в приложении единицы: готовое имя
+	// берётся из таблицы без выделений памяти.
+	key := faceNameKey{family, weight, italic}
+	faceNames.RLock()
+	name, ok := faceNames.m[key]
+	faceNames.RUnlock()
+	if ok {
+		return name
+	}
+	name = buildFontFace(family, weight, italic)
+	faceNames.Lock()
+	if len(faceNames.m) >= faceNamesMax {
+		clear(faceNames.m) // имена из данных (разметка, тема) не должны копиться без предела
+	}
+	faceNames.m[key] = name
+	faceNames.Unlock()
+	return name
+}
+
+type faceNameKey struct {
+	family string
+	weight int
+	italic bool
+}
+
+// faceNamesMax — предел таблицы собранных имён.
+const faceNamesMax = 512
+
+var faceNames = struct {
+	sync.RWMutex
+	m map[faceNameKey]string
+}{m: map[faceNameKey]string{}}
+
+func buildFontFace(family string, weight int, italic bool) string {
 	var b strings.Builder
 	b.WriteString(fontFacePrefix)
 	b.WriteString(strconv.Itoa(weight))

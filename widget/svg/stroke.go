@@ -66,6 +66,7 @@ type stroker struct {
 // rasterStrokeJoins — обводка по-настоящему: стыки, концы, пунктир. Толщина
 // sw — в пикселях устройства; mapPt переводит точку viewBox в пиксели.
 func rasterStrokeJoins(w, h int, contours []Contour, p strokeParams, mapPt func(Point) (float32, float32)) *image.Alpha {
+	contours = finiteContours(contours, mapPt)
 	st := &stroker{z: vector.NewRasterizer(w, h), p: p}
 	if p.miter < 1 {
 		st.p.miter = defaultMiterLimit

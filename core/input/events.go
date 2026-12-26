@@ -603,8 +603,23 @@ func (d *Dispatcher) SendMouseButton(x, y int, btn widget.MouseButton, pressed b
 			// будет закрыт/удалён, release не пролетит на виджет снизу.
 			d.pressConsumer = capturer
 
+			// Захватчик без фокуса (заголовок окна, сплиттер) фокус не трогает:
+			// перетаскивание окна не должно отнимать его у поля. Но нажатие
+			// могло убрать фокусный виджет из дерева — вкладка заголовка
+			// сменила содержимое окна, — и клавиши уходили бы в невидимое
+			// поле. Обычный путь нажатия в этом месте снимает фокус.
+			var focusedBefore widget.Widget
+			if _, ok := capturer.(widget.Focusable); !ok {
+				if f := d.focus.get(); f != nil && d.inTree(f) {
+					focusedBefore = f
+				}
+			}
+
 			if mc, ok := capturer.(widget.MouseClickHandler); ok {
 				deliverButton(mc, ev, capOff)
+			}
+			if focusedBefore != nil && d.focus.get() == focusedBefore && !d.inTree(focusedBefore) {
+				d.focus.set(nil)
 			}
 			return
 		}

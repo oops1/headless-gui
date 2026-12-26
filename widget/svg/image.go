@@ -27,8 +27,9 @@ type Image struct {
 // суммарно по документу: иначе маленький файл раздувается в сотни мегабайт.
 const maxImagePixels = 8 << 20
 
-// decodeDataURI декодирует data:image/...;base64,... в картинку.
-func decodeDataURI(s string) (image.Image, bool) {
+// decodeDataURI декодирует data:image/...;base64,... в картинку не больше
+// maxPix пикселей: размер проверяется по заголовку, до декодирования.
+func decodeDataURI(s string, maxPix int) (image.Image, bool) {
 	s = strings.TrimSpace(s)
 	if len(s) < 6 || !strings.EqualFold(s[:5], "data:") {
 		return nil, false
@@ -64,7 +65,7 @@ func decodeDataURI(s string) (image.Image, bool) {
 		raw = []byte(dec)
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > maxImagePixels {
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxPix/cfg.Height {
 		return nil, false
 	}
 	img, _, err := image.Decode(bytes.NewReader(raw))
@@ -89,17 +90,10 @@ func (b *builder) addImage(n *xnode, st inherited) {
 	var pix *image.RGBA
 	iw, ih := 0, 0
 	if !b.noEffects {
-		img, ok := decodeDataURI(href)
-		if !ok {
+		if pix = b.imagePix(n, href); pix == nil {
 			return
 		}
-		bnd := img.Bounds()
-		iw, ih = bnd.Dx(), bnd.Dy()
-		if b.shared.pixels += iw * ih; b.shared.pixels > maxImagePixels {
-			return
-		}
-		pix = image.NewRGBA(image.Rect(0, 0, iw, ih))
-		draw.Draw(pix, pix.Bounds(), img, bnd.Min, draw.Src)
+		iw, ih = pix.Rect.Dx(), pix.Rect.Dy()
 	} else {
 		// для габаритов достаточно заданного размера
 		iw, ih = int(math.Max(w, 1)), int(math.Max(h, 1))
@@ -143,6 +137,30 @@ func (b *builder) addImage(n *xnode, st inherited) {
 	})
 }
 
+// imagePix отдаёт пиксели <image> n (nil — картинки нет: не data:, не
+// декодируется, не помещается в бюджет maxImagePixels на документ). Узел
+// декодируется один раз, сколько бы <use> на него ни ссылалось: раньше каждое
+// раскрытие декодировало картинку заново и заново занимало под неё память, а
+// исчерпанный бюджет не мешал декодировать — только выбрасывать готовое.
+// Пиксели общие для всех фигур узла; их никто не меняет.
+func (b *builder) imagePix(n *xnode, href string) *image.RGBA {
+	if pix, ok := b.shared.images[n]; ok {
+		return pix
+	}
+	if b.shared.images == nil {
+		b.shared.images = map[*xnode]*image.RGBA{}
+	}
+	var pix *image.RGBA
+	if img, ok := decodeDataURI(href, maxImagePixels-b.shared.pixels); ok {
+		bnd := img.Bounds()
+		b.shared.pixels += bnd.Dx() * bnd.Dy()
+		pix = image.NewRGBA(image.Rect(0, 0, bnd.Dx(), bnd.Dy()))
+		draw.Draw(pix, pix.Bounds(), img, bnd.Min, draw.Src)
+	}
+	b.shared.images[n] = pix
+	return pix
+}
+
 // imgPainter красит пиксели устройства выборкой из картинки.
 type imgPainter struct {
 	src        *image.RGBA // премультиплицированный, возможно уменьшенный
@@ -153,8 +171,9 @@ type imgPainter struct {
 	maxX, maxY int
 }
 
-// newImgPainter готовит выборку. dev2vb — устройство → viewBox.
-func newImgPainter(im *Image, dev2vb Matrix, current color.RGBA, tint bool, cm *[20]float64) *imgPainter {
+// newImgPainter готовит выборку. dev2vb — устройство → viewBox. bud — бюджет
+// растеризации (nil — без предела).
+func newImgPainter(im *Image, dev2vb Matrix, current color.RGBA, tint bool, cm *[20]float64, bud *rasterBudget) *imgPainter {
 	if im == nil || im.Pix == nil {
 		return nil
 	}
@@ -168,12 +187,43 @@ func newImgPainter(im *Image, dev2vb Matrix, current color.RGBA, tint bool, cm *
 	// муар. Масштаб — сколько пикселей картинки приходится на пиксель экрана.
 	scale := math.Sqrt(math.Abs(d2i.Det()))
 	if k := int(scale); k >= 2 {
-		src = boxDownscale(src, k)
-		f := 1 / float64(k)
-		d2i = ScaleM(f, f).Mul(d2i)
+		if small := bud.downscale(src, k); small != nil {
+			src = small
+			f := 1 / float64(k)
+			d2i = ScaleM(f, f).Mul(d2i)
+		}
 	}
 	b := src.Bounds()
 	return &imgPainter{src: src, d2i: d2i, current: current, tint: tint, cm: cm, maxX: b.Dx() - 1, maxY: b.Dy() - 1}
+}
+
+// downscale — boxDownscale с памятью и бюджетом на растеризацию. Картинка,
+// на которую ссылаются тысячи <use>, уменьшается один раз, а не на каждой
+// ссылке. nil — бюджет усреднения исчерпан (тысячи ссылок, все в разном
+// масштабе): вызывающий берёт выборку из исходника — с муаром, зато за время,
+// не зависящее от размера картинки.
+func (b *rasterBudget) downscale(src *image.RGBA, k int) *image.RGBA {
+	if b == nil {
+		return boxDownscale(src, k)
+	}
+	key := scaledKey{src, k}
+	if im := b.scaled[key]; im != nil {
+		return im
+	}
+	n := src.Rect.Dx() * src.Rect.Dy()
+	if n > b.imgPix {
+		return nil
+	}
+	b.imgPix -= n
+	im := boxDownscale(src, k)
+	if len(b.scaled) >= maxScaledImages {
+		b.scaled = nil // простейшая политика, как у кэша растеризаций
+	}
+	if b.scaled == nil {
+		b.scaled = map[scaledKey]*image.RGBA{}
+	}
+	b.scaled[key] = im
+	return im
 }
 
 // boxDownscale уменьшает картинку в k раз усреднением блоков k×k.

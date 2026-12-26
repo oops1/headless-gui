@@ -37,6 +37,7 @@ type lkXServer struct {
 
 	mu   sync.Mutex
 	reqs [][]byte
+	seq  uint16 // номер последнего прочитанного запроса: его сервер ставит в ответ
 
 	xkb        bool          // расширение XKEYBOARD есть
 	xkbOld     bool          // и отказывается от версии 1.0
@@ -121,6 +122,7 @@ func (s *lkXServer) read() {
 		req := append(hdr, body...)
 		s.mu.Lock()
 		s.reqs = append(s.reqs, req)
+		s.seq++
 		s.mu.Unlock()
 		s.handle(req)
 	}
@@ -156,30 +158,30 @@ func (s *lkXServer) handle(req []byte) {
 		if s.xkb && string(req[8:8+nameLen]) == "XKEYBOARD" {
 			r[8], r[9], r[10] = 1, lkXkbMajor, lkXkbFirst
 		}
-		s.out <- r
+		s.out <- x11StampSeq(r, s.seq)
 	case req[0] == 16: // InternAtom
 		r := lkReply(0)
 		nameLen := int(le.Uint16(req[4:6]))
 		le.PutUint32(r[8:12], s.lkAtom(string(req[8:8+nameLen])))
-		s.out <- r
+		s.out <- x11StampSeq(r, s.seq)
 	case req[0] == 43: // GetInputFocus
-		s.out <- lkReply(0)
+		s.out <- x11StampSeq(lkReply(0), s.seq)
 	case req[0] == 101: // GetKeyboardMapping: по символу на клавишу, все пустые
 		count := int(req[5])
 		r := lkReply(count)
 		r[1] = 1
-		s.out <- r
+		s.out <- x11StampSeq(r, s.seq)
 	case req[0] == 25: // SendEvent: окно разбудило само себя
-		s.out <- append([]byte(nil), req[12:44]...)
+		s.out <- x11StampSeq(append([]byte(nil), req[12:44]...), s.seq)
 	case req[0] == 119: // GetModifierMapping
 		r := lkReply(2 * s.perMod)
 		r[1] = byte(s.perMod)
 		copy(r[32:], s.modMap)
-		s.out <- r
+		s.out <- x11StampSeq(r, s.seq)
 	case req[0] == 38: // QueryPointer
 		r := lkReply(0)
 		le.PutUint16(r[24:26], uint16(s.locked)|s.extraMask)
-		s.out <- r
+		s.out <- x11StampSeq(r, s.seq)
 	case req[0] == lkXkbMajor && s.xkb:
 		s.handleXkb(req)
 	}
@@ -194,7 +196,7 @@ func (s *lkXServer) handleXkb(req []byte) {
 			r[1] = 1
 		}
 		le.PutUint16(r[8:10], 1)
-		s.out <- r
+		s.out <- x11StampSeq(r, s.seq)
 	case xkbMinorGetNames:
 		var present uint32
 		var atoms []uint32
@@ -210,7 +212,7 @@ func (s *lkXServer) handleXkb(req []byte) {
 		for i, a := range atoms {
 			le.PutUint32(r[32+4*i:], a)
 		}
-		s.out <- r
+		s.out <- x11StampSeq(r, s.seq)
 	case xkbMinorGetIndicatorState:
 		var state uint32
 		for i, ind := range s.indicators {
@@ -220,16 +222,16 @@ func (s *lkXServer) handleXkb(req []byte) {
 		}
 		r := lkReply(0)
 		le.PutUint32(r[8:12], state)
-		s.out <- r
+		s.out <- x11StampSeq(r, s.seq)
 	case xkbMinorGetState:
 		r := lkReply(0)
 		r[11] = s.locked
-		s.out <- r
+		s.out <- x11StampSeq(r, s.seq)
 	case xkbMinorLatchLockState:
 		if s.latchErr {
 			e := make([]byte, 32) // ошибка вместо ответа: тип 0, код BadMatch
 			e[1] = 8
-			s.out <- e
+			s.out <- x11StampSeq(e, s.seq)
 			return
 		}
 		affect, locks := req[6], req[7]

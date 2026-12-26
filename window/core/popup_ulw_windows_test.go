@@ -134,6 +134,12 @@ func TestWin32PopupSystem_DWMRoundsAndShadows(t *testing.T) {
 		t.Skip("экран не читается")
 	}
 	underBelow, _ := screenPixel(px+100, py+150+4)
+	// На чёрном проверять нечем: скруглённый угол показывает то, что под
+	// окном, — тот же чёрный, по которому тест узнаёт «угол не срезан», — а
+	// тень чёрное не затемнит.
+	if under == 0 || underBelow == 0 {
+		t.Skip("под окном чёрный экран — скругление и тень на нём не видны")
+	}
 
 	img := image.NewRGBA(image.Rect(0, 0, 200, 150))
 	for i := 0; i < len(img.Pix); i += 4 {

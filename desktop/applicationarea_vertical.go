@@ -67,6 +67,7 @@ func (a *ApplicationArea) preferredVertical(n int, avail image.Point) image.Poin
 func (a *ApplicationArea) layoutVertical(b image.Rectangle, n int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.rects = nil
 
 	gap := int(a.metric(KeyTaskButtonGap))
 	per := a.verticalSide(b.Dx())

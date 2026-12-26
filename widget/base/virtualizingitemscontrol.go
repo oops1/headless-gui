@@ -44,7 +44,11 @@ type VirtualizingItemsControl struct {
 	boundCV   *CollectionView
 	boundCVID int
 
-	mu      sync.Mutex
+	mu sync.Mutex
+	// visRev — номер прохода updateVisible: фабрика строки зовётся вне замка
+	// и вправе сама сменить данные или прокрутку; проход, обнаруживший после
+	// неё более новый, уступает ему.
+	visRev  uint64
 	items   []interface{}
 	build   func(item interface{}, index int) Widget
 	cache   map[int]Widget // индекс элемента → материализованный виджет
@@ -78,6 +82,7 @@ func NewVirtualizingItemsControl() *VirtualizingItemsControl {
 func (v *VirtualizingItemsControl) SetItemBuilder(f func(item interface{}, index int) Widget) {
 	v.mu.Lock()
 	v.build = f
+	v.visRev++                 // строки прежней фабрики устарели
 	v.cache = map[int]Widget{} // сбрасываем кэш — фабрика изменилась
 	v.mu.Unlock()
 	v.updateVisible()
@@ -153,6 +158,10 @@ func (v *VirtualizingItemsControl) maxScrollLocked() int {
 }
 
 func (v *VirtualizingItemsControl) clampScrollLocked() {
+	// Зовётся из каждого места, где меняются данные или прокрутка, под тем
+	// же замком: новая редакция появляется вместе с новым состоянием, и
+	// проход, строивший строки по прежнему, увидит это до записи в кэш.
+	v.visRev++
 	maxS := v.maxScrollLocked()
 	if v.scrollY < 0 {
 		v.scrollY = 0
@@ -196,6 +205,11 @@ func (v *VirtualizingItemsControl) ScrollY() int {
 // вышедшие за пределы и переустанавливает список детей контейнера.
 func (v *VirtualizingItemsControl) updateVisible() {
 	v.mu.Lock()
+	// Каждый проход — новая редакция окна строк, и «пустой» тоже: иначе
+	// проход, строивший строки вне замка, вернул бы их в кэш и в дети уже
+	// после того, как данные очистили.
+	v.visRev++
+	rev := v.visRev
 	b := v.bounds
 	ih := v.ih()
 	n := len(v.items)
@@ -224,22 +238,64 @@ func (v *VirtualizingItemsControl) updateVisible() {
 		}
 	}
 
-	// Материализуем недостающее и собираем упорядоченный список детей.
-	children := make([]Widget, 0, end-start+1)
-	for i := start; i <= end; i++ {
-		w := v.cache[i]
-		if w == nil {
-			w = v.build(v.items[i], i)
-			if w == nil {
-				continue
-			}
-			v.cache[i] = w
+	count := max(end-start+1, 0)
+	rows := make([]Widget, count)
+	for i := range rows {
+		rows[i] = v.cache[start+i]
+	}
+	items, build, scrollY := v.items, v.build, v.scrollY
+	v.mu.Unlock()
+
+	// Материализуем недостающее БЕЗ замка: фабрика строки — чужой код, и
+	// обращение оттуда к самому списку (ItemCount, ScrollY) под замком
+	// заклинивало бы навсегда.
+	fresh := make([]bool, count)
+	for i := range rows {
+		if rows[i] == nil {
+			rows[i] = build(items[start+i], start+i)
+			fresh[i] = rows[i] != nil
 		}
-		itemY := b.Min.Y + i*ih - v.scrollY
+	}
+
+	// stale — проход устарел: фабрика (или другая горутина) сменила данные
+	// либо прокрутку, и более новый проход уже собрал окно по новому
+	// состоянию. Строки из кэша у проходов общие, поэтому устаревший не
+	// вправе их даже двигать: он расставил бы их по старой прокрутке.
+	stale := func() bool {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		return v.visRev != rev
+	}
+
+	v.mu.Lock()
+	if v.visRev != rev {
+		v.mu.Unlock()
+		return
+	}
+	for i, w := range rows {
+		if fresh[i] {
+			v.cache[start+i] = w
+		}
+	}
+	v.mu.Unlock()
+
+	// Расстановка — тоже без замка (SetBounds строки — чужой код), но с
+	// проверкой редакции перед каждой строкой.
+	children := make([]Widget, 0, count)
+	for i, w := range rows {
+		if w == nil {
+			continue
+		}
+		if stale() {
+			return
+		}
+		itemY := b.Min.Y + (start+i)*ih - scrollY
 		w.SetBounds(image.Rect(b.Min.X, itemY, b.Min.X+cw, itemY+ih))
 		children = append(children, w)
 	}
-	v.mu.Unlock()
+	if stale() {
+		return
+	}
 
 	// Заменяем детей (под защитой Base — без удержания v.mu, т.к. SetBounds
 	// детей мог рекурсивно дернуть наш код).
@@ -334,13 +390,30 @@ func (v *VirtualizingItemsControl) OnMouseButton(e MouseEvent) bool {
 		return false
 	}
 
-	// Колесо мыши.
-	if e.Button == MouseWheelUp {
-		v.ScrollBy(-vicWheelStep)
-		return true
-	}
-	if e.Button == MouseWheelDown {
-		v.ScrollBy(vicWheelStep)
+	// Колесо мыши. Тик приходит парой «нажатие и отпускание» — прокручивает
+	// только нажатие (иначе шаг удваивался), а событие поглощается только при
+	// настоящем сдвиге: у края и в списке без прокрутки колесо всплывает к
+	// родительскому ScrollView (как у ListView).
+	if e.Button == MouseWheelUp || e.Button == MouseWheelDown {
+		if !e.Pressed {
+			return false
+		}
+		step := vicWheelStep
+		if e.Button == MouseWheelUp {
+			step = -step
+		}
+		v.mu.Lock()
+		next := min(max(v.scrollY+step, 0), v.maxScrollLocked())
+		if next == v.scrollY {
+			// У края колесо ничего не меняет: редакцию не поднимаем — за ней
+			// не идёт проход, и идущая постройка строк бросила бы работу.
+			v.mu.Unlock()
+			return false
+		}
+		v.scrollY = next
+		v.visRev++
+		v.mu.Unlock()
+		v.updateVisible()
 		return true
 	}
 

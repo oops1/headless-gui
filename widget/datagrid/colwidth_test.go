@@ -136,3 +136,71 @@ func TestColumnWidth_UnboundedSplitsByWeight(t *testing.T) {
 		t.Errorf("колонка веса 3 заняла %d, ждали 300", got)
 	}
 }
+
+// Полоса прокрутки, появившись, отнимает место у колонок, и ширины
+// перекладываются. Ширину, заданную пользователем мышью, перекладка не
+// сбрасывает: ресайз пишет только ActualWidth, а Width() колонки прежний.
+// Star-колонка при этом ужимается ровно на ширину полосы: таблица после
+// ресайза шире окна, и делить «остаток» заново значило бы скачок ширины.
+func TestManualWidthSurvivesScrollbar(t *testing.T) {
+	type row struct{ N int }
+	dg := New()
+	dg.RowHeight, dg.HeaderHeight = 20, 20
+	c1 := NewTextColumn("N", "N")
+	c1.SetWidth(ColumnWidth{Mode: ColumnWidthPixel, Value: 100})
+	c2 := NewTextColumn("M", "N")
+	c2.SetWidth(ColumnWidth{Mode: ColumnWidthStar, Value: 1})
+	dg.AddColumn(c1)
+	dg.AddColumn(c2)
+	oc := NewObservableCollection()
+	oc.Add(&row{1})
+	dg.SetItemsSource(oc)
+	dg.SetBounds(image.Rect(0, 0, 300, 100))
+	dg.Draw(&nopDrawCtx{})
+	if c1.ActualWidth() != 100 || c2.ActualWidth() != 200 {
+		t.Fatalf("исходные ширины %d и %d, ожидались 100 и 200", c1.ActualWidth(), c2.ActualWidth())
+	}
+
+	// Тянем правый край первой колонки на 50 точек.
+	x := c1.ActualWidth()
+	dg.OnMouseButtonMod(x, 10, 0, true, false, false)
+	dg.OnMouseMove(x+50, 10)
+	dg.OnMouseButtonMod(x+50, 10, 0, false, false, false)
+	dg.Draw(&nopDrawCtx{})
+	if c1.ActualWidth() != 150 {
+		t.Fatalf("после ресайза ширина %d, ожидалась 150", c1.ActualWidth())
+	}
+	starBefore := c2.ActualWidth()
+
+	for i := 0; i < 20; i++ {
+		oc.Add(&row{i})
+	}
+	dg.Draw(&nopDrawCtx{})
+	if !dg.needsScrollbar() {
+		t.Fatal("полоса прокрутки не появилась — тест ничего не проверяет")
+	}
+	if c1.ActualWidth() != 150 {
+		t.Errorf("ручная ширина потеряна: %d, ожидалась 150", c1.ActualWidth())
+	}
+	if want := starBefore - scrollbarWidth; c2.ActualWidth() != want {
+		t.Errorf("Star-колонка = %d, ожидалась %d (было %d)", c2.ActualWidth(), want, starBefore)
+	}
+
+	// Полоса ушла — Star-колонка вернула свою ширину, ручная ширина цела.
+	oc.Clear()
+	oc.Add(&row{1})
+	dg.Draw(&nopDrawCtx{})
+	if dg.needsScrollbar() {
+		t.Fatal("полоса прокрутки не исчезла")
+	}
+	if c1.ActualWidth() != 150 || c2.ActualWidth() != starBefore {
+		t.Errorf("без полосы ширины %d и %d, ожидались 150 и %d", c1.ActualWidth(), c2.ActualWidth(), starBefore)
+	}
+
+	// Полная перекладка (смена границ) ширины считает заново, как и раньше.
+	dg.SetBounds(image.Rect(0, 0, 400, 100))
+	dg.Draw(&nopDrawCtx{})
+	if c1.ActualWidth() != 100 || c2.ActualWidth() != 300 {
+		t.Errorf("после смены границ ширины %d и %d, ожидались 100 и 300", c1.ActualWidth(), c2.ActualWidth())
+	}
+}

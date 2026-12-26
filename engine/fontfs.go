@@ -62,6 +62,7 @@ func (e *Engine) RegisterFontFS(fsys fs.FS, dir string) error {
 		return fmt.Errorf("RegisterFontFS %q: %w", dir, err)
 	}
 
+	defer e.Invalidate()
 	e.frameMu.Lock()
 	defer e.frameMu.Unlock()
 	defer widget.BumpTextMetricsRev() // замеры зарегистрированными шрифтами устарели

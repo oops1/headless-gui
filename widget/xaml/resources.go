@@ -1,12 +1,12 @@
 // resources.go — WPF Resources, Styles и markup-расширения (P0).
 //
 // Реализовано как пред-обработка дерева Element ДО построения виджетов:
-//   1. collect  — собирает ResourceDictionary / <X.Resources>: скалярные
-//                 ресурсы (цвета/строки/числа) по x:Key и стили <Style>.
-//   2. process  — резолвит markup в атрибутах ({StaticResource},
-//                 {DynamicResource}, {Binding}, {x:Null}) и применяет стили
-//                 (Setter'ы вливаются в атрибуты элемента как значения
-//                 по умолчанию — явные атрибуты имеют приоритет).
+//  1. collect  — собирает ResourceDictionary / <X.Resources>: скалярные
+//     ресурсы (цвета/строки/числа) по x:Key и стили <Style>.
+//  2. process  — резолвит markup в атрибутах ({StaticResource},
+//     {DynamicResource}, {Binding}, {x:Null}) и применяет стили
+//     (Setter'ы вливаются в атрибуты элемента как значения
+//     по умолчанию — явные атрибуты имеют приоритет).
 //
 // Такой подход не требует менять сигнатуры ~25 построителей: существующие
 // билдеры читают уже подготовленные атрибуты через el.attr(...).
@@ -55,7 +55,7 @@ type xamlEnv struct {
 	scalars        map[string]string     // x:Key → скалярное значение (цвет/строка/число)
 	keyedStyles    map[string]*xamlStyle // x:Key → стиль
 	implicitStyles map[string]*xamlStyle // TargetType → неявный стиль
-	templates      map[string]*Element  // x:Key → <ControlTemplate>
+	templates      map[string]*Element   // x:Key → <ControlTemplate>
 
 	bindings []pendingBinding // собранные {Binding} для живой привязки
 	triggers []pendingTrigger // собранные DataTrigger для динамических сеттеров
@@ -63,6 +63,12 @@ type xamlEnv struct {
 	virtuals []pendingVirtual // VirtualizingItemsControl'ы (виртуализация)
 	locs     []pendingLoc     // {Loc Key} — локализованные строки (динамические)
 	nameSeq  int              // счётчик авто-имён для безымянных элементов
+
+	// tmplDepth — сколько раскрытий ControlTemplate вложено одно в другое на
+	// текущем пути обхода; tmplNodes — сколько узлов шаблоны уже породили
+	// (см. maxTemplateDepth, maxTemplateNodes).
+	tmplDepth int
+	tmplNodes int
 
 	// inItemTemplate=true внутри клонов DataTemplate: биндинги резолвятся
 	// одноразово против элемента коллекции и НЕ регистрируются как живые.
@@ -338,6 +344,10 @@ func (env *xamlEnv) processAt(el *Element, ctx interface{}, depth int) {
 	if tag == "contentcontrol" || tag == "headeredcontentcontrol" {
 		if env.expandControlTemplate(el) {
 			tag = strings.ToLower(el.Tag)
+			// Всё поддерево el теперь — раскрытие шаблона: вложенные в него
+			// раскрытия считаются глубже.
+			env.tmplDepth++
+			defer func() { env.tmplDepth-- }()
 		}
 	}
 
@@ -533,7 +543,7 @@ func (env *xamlEnv) expandItemsControl(el *Element, ctx interface{}) bool {
 	if !ok {
 		return false
 	}
-	items := base.CollectionItems(val)
+	items := collectionItems(val)
 
 	// Сохраняем СЫРОЙ шаблон (до обработки) для живого перестроения.
 	rawTmpl := cloneXElement(tmpl)

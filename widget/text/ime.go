@@ -59,8 +59,29 @@ func (t *TextBox) IMESetComposition(text string, caret int) {
 	rs := []rune(text)
 	t.mu.Lock()
 	t.imeReplaceLocked(rs, caret)
+	onCh, txt := t.imeAbandonedLocked()
 	t.mu.Unlock()
 	t.Invalidate()
+	if onCh != nil {
+		onCh(txt)
+	}
+}
+
+// imeAbandonedLocked — набор кончился ничем (отмена или пустая композиция),
+// но успел заместить выделение: текст изменился, и OnChange должен об этом
+// узнать. Возвращает обработчик и текст для вызова после Unlock (nil —
+// сообщать не о чем). Вызывать под t.mu.
+func (t *TextBox) imeAbandonedLocked() (func(string), string) {
+	if t.ime.active || !t.imeCutSel {
+		return nil, ""
+	}
+	t.imeCutSel = false
+	// Удаление выделения — настоящая правка: закрываем её в истории, иначе
+	// Ctrl+Z сразу после отмены набора ничего бы не вернул. Отмена в IME
+	// приходит пустой композицией, а не IMECancel.
+	t.commitUndo(t.caret)
+	onCh := t.OnChange
+	return onCh, t.changeText(onCh)
 }
 
 // IMECommit завершает ввод: набранное становится обычным текстом.
@@ -70,7 +91,13 @@ func (t *TextBox) IMECommit(text string) {
 	}
 	rs := []rune(text)
 	t.mu.Lock()
+	// Принятый ввод — правка текста, как нажатие клавиши: о ней узнаёт
+	// OnChange. Раньше набранное через IME (китайский, японский, эмодзи
+	// панели Windows) до приложения не доходило — привязка и проверка поля
+	// видели прежний текст. Пустое принятие без композиции ничего не меняет.
+	changed := len(rs) > 0 || t.ime.active || t.imeCutSel
 	t.imeReplaceLocked(rs, len(rs))
+	t.imeCutSel = false
 	from := t.caret
 	if f, _, ok := t.ime.imeRange(); ok {
 		// Набранное стало обычным текстом — это правка, и её можно отменить.
@@ -81,8 +108,16 @@ func (t *TextBox) IMECommit(text string) {
 	}
 	t.commitUndo(from)
 	t.ime.clear() // текст уже на месте — он больше не композиция
+	var onCh func(string)
+	if changed {
+		onCh = t.OnChange
+	}
+	text2 := t.changeText(onCh)
 	t.mu.Unlock()
 	t.Invalidate()
+	if onCh != nil {
+		onCh(text2)
+	}
 }
 
 // IMECancel убирает набранное без следа.
@@ -90,8 +125,12 @@ func (t *TextBox) IMECancel() {
 	t.mu.Lock()
 	t.imeReplaceLocked(nil, 0)
 	t.commitUndo(t.caret) // выделение, замещённое набором, — настоящая правка: её можно отменить
+	onCh, txt := t.imeAbandonedLocked()
 	t.mu.Unlock()
 	t.Invalidate()
+	if onCh != nil {
+		onCh(txt)
+	}
 }
 
 // imeReplaceLocked заменяет прежнюю композицию на новую. Вызывать под t.mu.
@@ -114,8 +153,8 @@ func (t *TextBox) imeReplaceLocked(rs []rune, caret int) {
 		t.dirty = true
 	}
 	t.clampCaret()
-	if len(rs) > 0 {
-		t.deleteSel()
+	if len(rs) > 0 && t.deleteSel() {
+		t.imeCutSel = true
 	}
 	start := t.caret
 	if len(rs) > 0 {
@@ -167,10 +206,18 @@ func (t *TextInput) IMECommit(text string) {
 	}
 	rs := []rune(text)
 	t.mu.Lock()
+	changed := len(rs) > 0 || t.ime.active
 	t.imeReplaceLocked(rs, len(rs))
 	t.ime.clear()
+	var notify func()
+	if changed {
+		notify = t.changeNotifyLocked() // как при наборе с клавиатуры
+	}
 	t.mu.Unlock()
 	t.Invalidate()
+	if notify != nil {
+		notify()
+	}
 }
 
 func (t *TextInput) IMECancel() {

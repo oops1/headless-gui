@@ -54,10 +54,12 @@ type x11ShmState struct {
 
 	width, height int // размер сегмента в пикселях (совпадает с размером окна)
 
-	// busy — предыдущий кадр отправлен (sendEvent=1), ShmCompletion ещё не
-	// пришёл. Пишется из горутины блита (true) и из горутины цикла событий
-	// (false при ShmCompletion) — атомарный.
-	busy atomic.Bool
+	// busy — сегмент (его XID), кадр из которого отправлен (sendEvent=1), а
+	// ShmCompletion ещё не пришёл; 0 — память свободна. Хранится именно
+	// сегмент, а не флаг: после ресайза сегмент другой, и запоздавшее
+	// подтверждение старого не должно освобождать новый (x11ShmCompletion).
+	// Пишется из горутины блита и из горутины цикла событий — атомарный.
+	busy atomic.Uint32
 
 	fallback bool // true — SHM не используется, BlitRGBADirty всегда шлёт PutImage
 }
@@ -173,14 +175,22 @@ func (w *X11Window) x11ShmResize(width, height int) {
 	w.shm.width = width
 	w.shm.height = height
 	// Новый сегмент ничего ещё не отправлял — ждать ShmCompletion от старого
-	// (уже отсоединённого) сегмента незачем.
-	w.shm.busy.Store(false)
+	// (уже отсоединённого) сегмента незачем. Когда оно всё же придёт, новый
+	// сегмент оно не освободит: в нём назван старый (x11ShmCompletion).
+	w.shm.busy.Store(0)
 }
 
 // x11ShmClose освобождает локальный маппинг сегмента. Серверную половину
 // (аттач ShmAttach) X-сервер снимает сам при закрытии соединения клиента —
 // отдельный ShmDetach-запрос перед закрытием сокета не нужен.
 func (w *X11Window) x11ShmClose() {
+	// Под замком блита: кадр пишет в сегмент под ним же, а окно закрывают,
+	// когда насос кадров диалога ещё может быть в блите, — запись в снятую
+	// память роняла процесс. Close зовёт это ПОСЛЕ закрытия соединения: блит,
+	// застрявший в записи в сокет (сервер не читает), иначе держал бы замок
+	// вечно, и до закрытия соединения дело бы не дошло.
+	w.blitMu.Lock()
+	defer w.blitMu.Unlock()
 	if w.shm == nil || w.shm.data == nil {
 		return
 	}
@@ -202,7 +212,7 @@ func (w *X11Window) x11ShmBlit(img *image.RGBA, dirty image.Rectangle) bool {
 	if bounds.Dx() != shm.width || bounds.Dy() != shm.height {
 		return false
 	}
-	if !shm.busy.CompareAndSwap(false, true) {
+	if shm.shmseg == 0 || !shm.busy.CompareAndSwap(0, shm.shmseg) {
 		return false // предыдущий кадр ещё не подтверждён сервером (ShmCompletion)
 	}
 
@@ -239,10 +249,28 @@ func (w *X11Window) x11ShmBlit(img *image.RGBA, dirty image.Rectangle) bool {
 // x11ShmCompletion — обработка события ShmCompletion (firstEvent+0): сервер
 // закончил читать сегмент из предыдущего ShmPutImage, память снова наша.
 // Вызывается из handleX11Event.
-func (w *X11Window) x11ShmCompletion() {
-	if w.shm != nil {
-		w.shm.busy.Store(false)
+//
+// Подтверждение называет сегмент, и освобождается только он. После ресайза
+// сегмент пересоздан, а подтверждение последнего кадра старого ещё в пути:
+// раньше оно снимало busy с нового, и следующий кадр писался в память, которую
+// сервер ещё читал (разорванный кадр).
+func (w *X11Window) x11ShmCompletion(buf []byte) {
+	if w.shm == nil {
+		return
 	}
+	if seg, ok := x11ShmCompletionSeg(buf); ok && seg != 0 {
+		w.shm.busy.CompareAndSwap(seg, 0)
+	}
+}
+
+// x11ShmCompletionSeg достаёт сегмент из события ShmCompletion. Раскладка
+// (shmproto.h): type, pad, sequence(2), drawable(4), minor_event(2),
+// major_event(1), pad, shmseg(4), offset(4).
+func x11ShmCompletionSeg(buf []byte) (uint32, bool) {
+	if len(buf) < 20 {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(buf[12:16]), true
 }
 
 // ─── Протокол: сборка запросов (чистые функции — см. x11shm_test.go) ───────
@@ -276,13 +304,11 @@ func parseQueryExtensionReply(reply []byte) (major, firstEvent byte, present boo
 	return major, firstEvent, present
 }
 
-// x11QueryShmExtension посылает QueryExtension("MIT-SHM") и читает reply
-// напрямую (см. комментарий x11ShmInit — событий на соединении ещё нет).
+// x11QueryShmExtension посылает QueryExtension("MIT-SHM") и читает reply,
+// сверяя его по номеру последовательности (x11Call).
 func (w *X11Window) x11QueryShmExtension() (major, firstEvent byte, ok bool) {
-	w.x11Send(x11QueryShmExtensionRequest())
-
-	reply := make([]byte, 32)
-	if !w.readFull(reply) {
+	reply, ok := w.x11Call(x11QueryShmExtensionRequest())
+	if !ok {
 		return 0, 0, false
 	}
 	major, firstEvent, present := parseQueryExtensionReply(reply)
@@ -306,13 +332,8 @@ func x11ShmQueryVersionRequest(major byte) []byte {
 // ответил успешным reply (тип 1). Сама версия/shared-pixmaps не используются:
 // нужен только ZPixmap-путь ShmPutImage.
 func (w *X11Window) x11ShmQueryVersion(major byte) bool {
-	w.x11Send(x11ShmQueryVersionRequest(major))
-
-	reply := make([]byte, 32)
-	if !w.readFull(reply) {
-		return false
-	}
-	return reply[0] == 1
+	_, ok := w.x11Call(x11ShmQueryVersionRequest(major))
+	return ok
 }
 
 // x11ShmAttachRequest — тело запроса ShmAttach (minor=1, length=4 слова):

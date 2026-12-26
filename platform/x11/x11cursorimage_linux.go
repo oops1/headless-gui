@@ -109,6 +109,12 @@ func (w *X11Window) cursorImageLocked(ci *base.CursorImage) uint32 {
 			cursor: id, drawable: w.wid,
 			pixmap: w.x11GenID(), gc: w.x11GenID(), picture: w.x11GenID(),
 		}
+		// Проверка (x11SyncCheck) открывается до запросов только у первого
+		// курсора: ей нужен номер первого из них.
+		var first uint16
+		if !im.verified {
+			first = w.x11SyncBegin()
+		}
 		for _, req := range x11RenderCursorRequests(ids, im.major, im.argb, ci) {
 			w.x11Send(req)
 		}
@@ -116,7 +122,7 @@ func (w *X11Window) cursorImageLocked(ci *base.CursorImage) uint32 {
 			// Первый курсор RENDER проверяем: отказ (BadAlloc, нет поддержки
 			// глубины 32) приходит ошибкой, а не ответом. Отказал — дальше
 			// 1-битные.
-			if !w.x11SyncCheck() {
+			if !w.x11SyncCheck(first) {
 				im.render = x11RenderNone
 				id = w.x11GenID()
 			} else {

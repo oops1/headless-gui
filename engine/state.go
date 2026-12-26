@@ -187,13 +187,19 @@ type frameState struct {
 	motion        atomic.Uint32
 	motionCounted atomic.Bool
 
-	saveDir   string        // если не пусто — сохранять PNG в эту директорию
-	saveCh    chan saveJob  // канал для асинхронного сохранения
-	saveDone  chan struct{} // закрывается, когда saveWorker завершил запись всех PNG
-	saveLimit atomic.Int64  // предел числа сохраняемых кадров (0 — без предела)
-	saveCount atomic.Int64
-	saveOnce  sync.Once // лог о достижении предела — один раз
-	snapPool  sync.Pool // пул снапшотов front-буфера для SaveFrames
+	saveDir  string        // если не пусто — сохранять PNG в эту директорию
+	saveCh   chan saveJob  // канал для асинхронного сохранения
+	saveDone chan struct{} // закрывается, когда saveWorker завершил запись всех PNG
+	// saveStart запускает saveWorker один раз (Start или первый сохраняемый
+	// кадр), saveStarted — запущен ли он; saveClosed (под frameMu) — Stop уже
+	// закрыл saveCh.
+	saveStart   sync.Once
+	saveStarted atomic.Bool
+	saveClosed  bool
+	saveLimit   atomic.Int64 // предел числа сохраняемых кадров (0 — без предела)
+	saveCount   atomic.Int64
+	saveOnce    sync.Once // лог о достижении предела — один раз
+	snapPool    sync.Pool // пул снапшотов front-буфера для SaveFrames
 }
 
 // overlayState — слои поверх дерева, которые остались у движка: стек

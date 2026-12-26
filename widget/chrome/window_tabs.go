@@ -60,6 +60,11 @@ type titleTabsState struct {
 	pressAt  image.Point
 	dragging bool
 	dragDX   int
+	// Какая вкладка в tabRects записана СО сдвигом перетаскивания и с каким:
+	// отрисовка кладёт туда прямоугольник, уже уведённый за курсором.
+	// shiftIdx = -1 — все прямоугольники на своих местах.
+	shiftIdx int
+	shiftDX  int
 }
 
 // Геометрия полосы вкладок заголовка.
@@ -97,7 +102,7 @@ func (w *Window) titleTabContentBG(content base.Widget) color.RGBA {
 // не рисуется (полосу занимают вкладки).
 func (w *Window) EnableTitleTabs() {
 	if w.titleTabs == nil {
-		w.titleTabs = &titleTabsState{active: -1, hoverIdx: -1, hoverClose: -1, pressIdx: -1}
+		w.titleTabs = &titleTabsState{active: -1, hoverIdx: -1, hoverClose: -1, pressIdx: -1, shiftIdx: -1}
 	}
 }
 
@@ -491,6 +496,7 @@ func (w *Window) drawTitleTabs(ctx base.DrawContext, left, right, y, th int) {
 	if avail < titleTabMinW || len(tabs) == 0 {
 		tt.mu.Lock()
 		tt.tabRects, tt.closeRects = nil, nil
+		tt.shiftIdx, tt.shiftDX = -1, 0
 		tt.plusRect, tt.menuRect = image.Rectangle{}, image.Rectangle{}
 		tt.mu.Unlock()
 		return
@@ -696,6 +702,10 @@ func (w *Window) drawTitleTabs(ctx base.DrawContext, left, right, y, th int) {
 
 	tt.mu.Lock()
 	tt.tabRects, tt.closeRects, tt.plusRect, tt.menuRect = tabRects, closeRects, plusRect, menuRect
+	tt.shiftIdx, tt.shiftDX = -1, 0
+	if dragIdx >= 0 && dragIdx < len(tabRects) && !tabRects[dragIdx].Empty() {
+		tt.shiftIdx, tt.shiftDX = dragIdx, dragDX
+	}
 	tt.mu.Unlock()
 }
 
@@ -893,6 +903,24 @@ func (w *Window) titleTabHitZone(pt image.Point) bool {
 		if !r.Empty() && pt.In(r) {
 			return true
 		}
+	}
+	return false
+}
+
+// titleTabBodyHit — точка на самой вкладке, а не на её «×»: с такого нажатия
+// может начаться перетаскивание.
+func (w *Window) titleTabBodyHit(pt image.Point) bool {
+	tt := w.titleTabs
+	if tt == nil {
+		return false
+	}
+	tt.mu.Lock()
+	defer tt.mu.Unlock()
+	for i, r := range tt.tabRects {
+		if r.Empty() || !pt.In(r) {
+			continue
+		}
+		return i >= len(tt.closeRects) || tt.closeRects[i].Empty() || !pt.In(tt.closeRects[i])
 	}
 	return false
 }

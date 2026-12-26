@@ -50,6 +50,7 @@ type x11Request struct {
 // serveFakeX читает запросы и отдаёт каждый в handler; непустой результат
 // записывается клиенту как ответ. Читает, пока сокет не закроют.
 func serveFakeX(server net.Conn, handler func(r x11Request) []byte) {
+	seq := uint16(0) // номер запроса: настоящий сервер ставит его в ответ
 	buf := make([]byte, 0, 4096)
 	tmp := make([]byte, 4096)
 	for {
@@ -65,11 +66,22 @@ func serveFakeX(server net.Conn, handler func(r x11Request) []byte) {
 			}
 			req := x11Request{major: buf[0], data: buf[1], raw: append([]byte(nil), buf[:size]...)}
 			buf = buf[size:]
+			seq++
 			if reply := handler(req); len(reply) > 0 {
-				server.Write(reply)
+				server.Write(x11StampSeq(reply, seq))
 			}
 		}
 	}
+}
+
+// x11StampSeq ставит в ответ или ошибку номер последовательности запроса, как
+// это делает настоящий сервер: окно сверяет по нему, чей это пакет. События не
+// трогает.
+func x11StampSeq(pkt []byte, seq uint16) []byte {
+	if len(pkt) >= 4 && pkt[0] <= 1 {
+		binary.LittleEndian.PutUint16(pkt[2:4], seq)
+	}
+	return pkt
 }
 
 // x11Reply собирает ответ: 32 байта заголовка (byte1 — «data» ответа) и тело.

@@ -10,6 +10,8 @@ package contracttest
 
 import (
 	"image"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,12 +131,24 @@ func setSizeBeforeCreate(t *testing.T, env Env) {
 func setSizeAfterCreate(t *testing.T, env Env) {
 	nw := created(t, env, 320, 200)
 	env.Pump(sizeIs(nw, 320, 200), wait)
+	// Колбэк зовёт горутина событий окна (у X11 — свой насос), а читает
+	// сценарий: последний размер — под замком.
+	var mu sync.Mutex
 	var last image.Point
-	nw.SetOnResize(func(w, h int) { last = image.Pt(w, h) })
+	lastSize := func() image.Point {
+		mu.Lock()
+		defer mu.Unlock()
+		return last
+	}
+	nw.SetOnResize(func(w, h int) {
+		mu.Lock()
+		last = image.Pt(w, h)
+		mu.Unlock()
+	})
 	nw.SetSize(420, 260)
-	if !env.Pump(func() bool { return sizeIs(nw, 420, 260)() && last == image.Pt(420, 260) }, wait) {
+	if !env.Pump(func() bool { return sizeIs(nw, 420, 260)() && lastSize() == image.Pt(420, 260) }, wait) {
 		w, h := nw.GetSize()
-		t.Errorf("SetSize(420, 260): размер %d×%d, SetOnResize получил %v", w, h, last)
+		t.Errorf("SetSize(420, 260): размер %d×%d, SetOnResize получил %v", w, h, lastSize())
 	}
 }
 
@@ -239,8 +253,11 @@ func activation(t *testing.T, env Env) {
 	if !ok {
 		t.Skip("бэкенд активации не умеет")
 	}
-	var active, seen bool
-	a.SetOnActivate(func(on bool) { active, seen = on, true })
+	// Колбэк зовёт горутина событий окна (у X11 — свой насос), а читает
+	// сценарий: флаги атомарные. active пишется раньше seen — увидевший seen
+	// видит и значение, с которым колбэк вызван.
+	var active, seen atomic.Bool
+	a.SetOnActivate(func(on bool) { active.Store(on); seen.Store(true) })
 	if err := nw.Create("contract", 320, 200); err != nil {
 		t.Skipf("окно не создаётся (нет рабочего стола?): %v", err)
 	}
@@ -248,11 +265,11 @@ func activation(t *testing.T, env Env) {
 	if !a.Activate() {
 		t.Skip("ОС не дала окну передний план (фоновый процесс)")
 	}
-	if !env.Pump(func() bool { return seen && active }, wait) {
+	if !env.Pump(func() bool { return seen.Load() && active.Load() }, wait) {
 		if env.Requests {
-			t.Skipf("запрос активации отправлен, но фокус окну не передан (SetOnActivate: вызван %v, активно %v)", seen, active)
+			t.Skipf("запрос активации отправлен, но фокус окну не передан (SetOnActivate: вызван %v, активно %v)", seen.Load(), active.Load())
 		}
-		t.Errorf("Activate принят, а SetOnActivate: вызван %v, активно %v", seen, active)
+		t.Errorf("Activate принят, а SetOnActivate: вызван %v, активно %v", seen.Load(), active.Load())
 	}
 }
 

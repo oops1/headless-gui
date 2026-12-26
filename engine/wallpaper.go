@@ -18,13 +18,15 @@ import (
 // Нет ни источника, ни фона — Mica нечего размывать, и слои рисуются сплошным
 // цветом темы (BackdropSpec.Fallback). Смена источника перерисовывает кадр.
 func (e *Engine) SetWallpaperSource(img image.Image) error {
-	e.bgGen.Add(1)
 	if img != nil {
 		if b := img.Bounds(); b.Empty() {
 			return fmt.Errorf("engine: SetWallpaperSource: изображение пустое %v", b)
 		}
 	}
 	e.frameMu.Lock() // источник читается при отрисовке — меняем между кадрами
+	// Поколение — под замком кадра: идущий кадр не запомнит старый фон под
+	// новым номером.
+	e.bgGen.Add(1)
 	e.mu.Lock()
 	e.canvas.SetWallpaperSource(img)
 	e.mu.Unlock()
