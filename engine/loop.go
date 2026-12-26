@@ -48,7 +48,7 @@ var _ loop.Host = loopHost{}
 func (h loopHost) RenderFrame() output.Frame { return h.e.renderFrame() }
 
 // StepAnimations шагает анимации цикла этого движка.
-func (h loopHost) StepAnimations(now time.Time) { widget.StepAnimationsFor(h.e, now) }
+func (h loopHost) StepAnimations(now time.Time) { widget.StepAnimationsLive(h.e, now) }
 
 // AnimationNeeded — кадр без инвалидации (invalidate.go).
 func (h loopHost) AnimationNeeded(interval time.Duration) bool { return h.e.animationNeeded(interval) }
