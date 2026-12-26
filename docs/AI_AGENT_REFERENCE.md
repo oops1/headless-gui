@@ -6455,6 +6455,25 @@ main window's thread: on Windows the message queue belongs to the thread that
 created the window. On X11 and Wayland the second window has its own
 connection and gets its own pump (Wayland did not have one before).
 
+Lifetime rules:
+
+- A closed child is torn down completely — by ×, by `child.Close()` or
+  together with the opener: its engine is stopped (do NOT call `Stop` on it),
+  hosted dialogs and floating dock panes are removed, subscriptions dropped.
+  A closed `Window` cannot be reopened: create a new `Window` and a new
+  engine.
+- `OpenWindow` returns an error when the opener is not created yet (called
+  before `Run`), when the opener is closed or closing, or when the OS window
+  could not be created. It never blocks on a closed opener. On error the
+  child's engine is still the caller's to stop.
+- If the opener closes while the child is being created, the child is closed
+  and torn down by the opener's teardown and `OpenWindow` returns the error —
+  no orphan window is left on screen.
+- Closing a window closes every window it opened (children of children
+  included). Closing a child never ends the main window's `Run`.
+- Call it from an engine goroutine (widget handlers) or any other goroutine;
+  not from the window thread itself.
+
 ### Text accessibility — v3.28
 
 The content of a text field travelled to a screen reader as one string — the

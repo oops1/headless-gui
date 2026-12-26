@@ -1896,6 +1896,34 @@ too, or its engine would keep running and its OS window would stay on screen.
 `OpenWindow` may be called from anywhere, including a button handler:
 creating the window is marshalled to the right thread by itself.
 
+A closed second window is torn down completely — by the × button, by its own
+`Close` or together with the main window, it makes no difference: its engine
+is stopped (do not call `Stop` yourself), dialogs and floating panes in their
+own OS windows are removed, subscriptions are dropped. It cannot be opened
+again: a new window needs a new `Window` and a new engine.
+
+```go
+// A window "on demand": a new one every time.
+openSettings := func() {
+    eng := engine.New(600, 400, 30)
+    eng.SetRoot(buildSettingsUI())
+    eng.Start()
+    if err := win.OpenWindow(window.New(eng, "Settings")); err != nil {
+        eng.Stop() // the window did not open — stop the engine yourself
+    }
+}
+```
+
+`OpenWindow` returns an error in three cases: the opening window has not been
+created yet (a call before `Run`), it is already closed or closing, or the OS
+window could not be created. On a closed window the call does not wait and
+answers with the error at once. If the opening window closed while the second
+one was being created, the second one is not left behind: it is closed and
+torn down, and `OpenWindow` returns the error.
+
+A second window can open a third the same way; closing a window closes every
+window it opened.
+
 **Title and closing.** The title changes on the fly — both in the strip the
 engine draws and in the taskbar:
 

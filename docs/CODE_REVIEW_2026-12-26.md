@@ -78,8 +78,6 @@ linux/darwin, тесты Linux-кода в WSL (X11 на живом сервер
   после `OnTitleTabChange` (на обычном пути — до доставки нажатия);
   программный `SetActiveTitleTab` фокус не снимает вовсе. Нужен способ «снять
   фокус с поддерева» в `internal/focusreq` и движке.
-- Документация `OpenWindow` (GUIDE, GUIDE_EN, AI_AGENT_REFERENCE) не отражает
-  новые правила закрытия.
 
 ### Чужие входные данные (SVG, XAML)
 
