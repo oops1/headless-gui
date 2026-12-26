@@ -4,6 +4,7 @@ package a11y
 
 import (
 	"image"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -184,6 +185,20 @@ func TestUIAStop_RealDisconnectProvider(t *testing.T) {
 	uiaDisconnectAll = func() { all++ }
 	t.Cleanup(func() { uiaDisconnectAll = prevAll })
 
+	// Настоящий вызов — с проверкой ответа: UIA при отключении сама
+	// опрашивает провайдер, и отказ (UIA_E_ELEMENTNOTAVAILABLE, E_FAIL)
+	// значит, что клиент об уходе элемента не узнает.
+	var hrMu sync.Mutex
+	hrs := map[uintptr]int{}
+	prevOne := uiaDisconnectOne
+	uiaDisconnectOne = func(p uintptr) {
+		hr, _, _ := procUiaDisconnectProvider.Call(p)
+		hrMu.Lock()
+		hrs[hr]++
+		hrMu.Unlock()
+	}
+	t.Cleanup(func() { uiaDisconnectOne = prevOne })
+
 	// Отключение идёт горутиной, не потоком окна (у неё нет ни COM, ни
 	// привязки к потоку): настоящий UiaDisconnectProvider обязан отработать и
 	// там, а поток окна сообщений в это время не разбирает.
@@ -195,6 +210,11 @@ func TestUIAStop_RealDisconnectProvider(t *testing.T) {
 	if all != 0 {
 		t.Error("при живом втором мосте отключены провайдеры всего процесса")
 	}
+	hrMu.Lock()
+	if hrs[win32.SOK] != n || len(hrs) != 1 {
+		t.Errorf("UiaDisconnectProvider: ответы %#v, ждал S_OK на всех %d элементах", hrs, n)
+	}
+	hrMu.Unlock()
 	b.mu.RLock()
 	left := len(b.elems)
 	b.mu.RUnlock()

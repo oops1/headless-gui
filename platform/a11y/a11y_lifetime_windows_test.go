@@ -516,3 +516,53 @@ func TestUIALifetime_ClientsRaceStop(t *testing.T) {
 		}
 	})
 }
+
+// Во время отключения методы, которыми UIA опознаёт элемент, отвечают из
+// последнего снимка, а снимок не пересобирается, даже если мост помечен
+// «грязным» (пересборка — поход в движок закрываемого окна). Без этих ответов
+// настоящий UiaDisconnectProvider отказывает: UIA_E_ELEMENTNOTAVAILABLE на
+// GetRuntimeId, E_FAIL — без QueryInterface(FragmentRoot) у корня.
+func TestUIALifetime_AttachedAnswersDuringDisconnect(t *testing.T) {
+	var b *uiaBridge
+	var rootID int32
+	calls := 0
+	one := func(p uintptr) {
+		calls++
+		e := uiaLookup(p)
+		out := new(uintptr)
+		val := new(comVariant)
+		if hr := comCall(e.fragmentPtr(), slotRuntimeID, uintptr(unsafe.Pointer(out))); hr != win32.SOK || *out == 0 {
+			t.Errorf("GetRuntimeId при отключении: hr=%#x out=%#x", hr, *out)
+		}
+		if hr := comCall(e.simplePtr(), slotPropertyValue, uiaPropControlType, uintptr(unsafe.Pointer(val))); hr != win32.SOK || val.vt == vtEmpty {
+			t.Errorf("GetPropertyValue при отключении: hr=%#x vt=%d", hr, val.vt)
+		}
+		if e.id == rootID {
+			*out = 0
+			if hr := comCall(e.simplePtr(), slotQueryInterface, uintptr(unsafe.Pointer(&iidProviderFragmentRoot)), uintptr(unsafe.Pointer(out))); hr != win32.SOK || *out == 0 {
+				t.Errorf("QI(FragmentRoot) корня при отключении: hr=%#x", hr)
+			} else {
+				comCall(*out, slotRelease)
+			}
+		}
+	}
+	isolateUIAStop(t, one, func() {})
+	b = lifetimeBridge(t, 0x7901, false)
+	rootID = b.rootID()
+	b.mu.Lock()
+	b.dirty = true
+	b.stamp = time.Time{}
+	view := b.view
+	b.mu.Unlock()
+	b.Stop()
+	b.stopWork.Wait()
+	if calls == 0 {
+		t.Fatal("отключение не вызывалось")
+	}
+	b.mu.RLock()
+	after := b.view
+	b.mu.RUnlock()
+	if after != view {
+		t.Error("снятый мост пересобрал снимок семантики")
+	}
+}
