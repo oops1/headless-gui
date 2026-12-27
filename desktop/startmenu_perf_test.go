@@ -153,8 +153,33 @@ func TestStartMenu10_ThemeAccentLanguageOnOpenMenu(t *testing.T) {
 // не среднее: тест идёт параллельно с другими пакетами, и один кадр,
 // застрявший за чужой работой, растягивал среднее за порог (52 мс при
 // обычных 8).
+//
+// Серия замеров повторяется до трёх раз, в зачёт идёт лучшая: на загруженной
+// машине CI (macOS, три ядра на все пакеты разом) за чужой работой застревала
+// вся серия — медиана 226 мс при обычных 6. Дорогой кадр — свойство кода, и
+// он дорог в каждой серии; занятая машина — нет.
 func TestStartMenu10_SidebarAnimationFramesAreCheap(t *testing.T) {
 	testreset.Globals(t)
+	lim := perfBudget(50 * time.Millisecond)
+	const attempts = 3
+	var best time.Duration
+	for a := 1; a <= attempts; a++ {
+		med := sidebarAnimationMedian(t)
+		t.Logf("медианный кадр анимации панели (серия %d): %v", a, med)
+		if a == 1 || med < best {
+			best = med
+		}
+		if best <= lim {
+			return
+		}
+	}
+	t.Errorf("кадр анимации панели %v в лучшей из %d серий — дороже %v", best, attempts, lim)
+}
+
+// sidebarAnimationMedian — медиана времени кадра за одну анимацию раскрытия
+// боковой панели на свежей сцене.
+func sidebarAnimationMedian(t *testing.T) time.Duration {
+	t.Helper()
 	s := newWin10Scene(t, 1280, 720, false, 1)
 	manyApps(s, 300)
 	s.open()
@@ -171,11 +196,7 @@ func TestStartMenu10_SidebarAnimationFramesAreCheap(t *testing.T) {
 		s.frame()
 		times = append(times, time.Since(start))
 	}
-	sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
-	med := times[frames/2]
-	t.Logf("медианный кадр анимации панели: %v", med)
-	if lim := perfBudget(50 * time.Millisecond); med > lim {
-		t.Errorf("кадр анимации панели %v — дороже %v", med, lim)
-	}
 	widget.StepAnimations(t0.Add(time.Second))
+	sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
+	return times[frames/2]
 }
