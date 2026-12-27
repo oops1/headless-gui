@@ -865,6 +865,18 @@ tw.Tree.OnNodeDrop  = func(d, target *treeview.TreeViewItem, p treeview.DropPosi
 // true from OnNodeDrop means "I handled it" — the tree moves nothing.
 tw.Tree.MoveNode(node, target, treeview.DropInside)
 
+// Selection vs. structure edits (v4.6). Removing a selected node does not drop
+// the selection at once: it is reconciled on the next row rebuild; rebuilding
+// with the same nodes keeps it silently. The resulting OnSelectedItemChanged /
+// OnSelectionChanged are fired by TreeViewWidget from the engine queue, after
+// the frame — handlers may call the engine. Only code drawing the
+// treeview.TreeView core WITHOUT TreeViewWidget needs these (UI thread, never
+// from Draw):
+tw.Tree.HasPendingSelection() bool // a selection event is waiting
+tw.Tree.FlushSelection()           // fire it now; no-op when nothing waits
+// TreeViewWidget.WantsCapture: captures the mouse on a press on the scrollbar
+// and, with CanUserDragNodes, on a node — a release outside the tree reaches it.
+
 // Dialog strings: override dlg.* directly, or alias them to your own keys.
 widget.RegisterStrings("EN", map[string]string{"dlg.cancel": "Never mind"})
 widget.AliasStrings(map[string]string{"dlg.ok": "btn.ok"})

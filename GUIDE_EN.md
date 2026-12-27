@@ -1095,6 +1095,27 @@ tw.Tree.CollapseItem(item)
 tw.Tree.ToggleExpand(item)
 ```
 
+Selection and structure edits. Removing a selected node (`SetRoots`,
+`ClearRoots`, editing `Children`) does not drop the selection at once: the
+reconciliation is deferred to the next row rebuild (draw, input, query).
+Rebuilding with the same nodes keeps the selection and fires nothing. If the
+node is gone, it leaves the set, and `OnSelectedItemChanged` /
+`OnSelectionChanged` arrive after the frame, from the engine queue — the
+handler may call the engine and show dialogs. Before the reconciliation
+`SelectedItem`, `SelectedItems` and `IsItemSelected` already skip removed nodes.
+
+`TreeViewWidget` delivers these events itself. Two methods are for code that
+draws the `treeview.TreeView` core without it (v4.6):
+
+```go
+tw.Tree.HasPendingSelection() bool // a selection event is waiting to be fired
+tw.Tree.FlushSelection()           // fire it now; a no-op when nothing waits
+```
+
+Call `FlushSelection` on the UI thread outside frame drawing (drawing runs
+under the frame lock, and a handler calling the engine would hang). Without the
+call the event arrives on the next input.
+
 Events:
 
 ```go
@@ -1138,6 +1159,11 @@ tw.Tree.SetItemsSource(coll)
 Keyboard: ↑/↓ navigation, ←/→ collapse/expand and parent/child traversal, Home/End, PageUp/PageDown, Enter/Space toggle + invoke.
 
 Mouse: click to select, double-click to expand/collapse, click arrow zone to toggle.
+
+Mouse capture (v4.6): `TreeViewWidget.WantsCapture` takes the mouse on a press
+on the scrollbar and — with `CanUserDragNodes` — on a node, so a release outside
+the tree still reaches it: the thumb does not stick to the cursor, and a node is
+not dropped the next time the mouse enters the tree.
 
 In XAML:
 
