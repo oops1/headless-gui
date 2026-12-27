@@ -5690,6 +5690,16 @@ The call comes on the engine's goroutine, at most once per frame interval, and
 repeats while the damage is undrawn and no frame is requested: answer at once
 or later, when a buffer frees up. Under ticker pacing there is no call.
 
+Since v4.6 the call about damage declared by a posted job (`Post`: input, a
+hover) comes right after that job rather than on the next tick, so the answer
+to input does not wait up to a whole frame interval. A frame requested when
+nothing has changed since the last one is not produced under on-demand
+rendering: asking for a frame "just in case" costs nothing. An animation made a
+moment ago runs, in a running engine, from the moment it was made rather than
+from its first step: its very first step is visible. A loop of your own on top
+of `widget.StepAnimationsFor` gets the same from
+`widget.StepAnimationsLive(key, time.Now())`.
+
 #### A whole frame on request (v4.3)
 
 ```go

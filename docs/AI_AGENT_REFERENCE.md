@@ -10634,6 +10634,22 @@ scene pilot"). New public API, no behaviour change for existing programs.
   the last drawn frame's (or a whole frame is pending, or `AnimationNeeded`) and no frame
   is requested. The consumer answers with `RequestFrame`. The external branch of the loop
   now records `lastGen` before rendering. Never called under ticker pacing; `nil` removes.
+  v4.6 (`noteFrameNeededAfterPost`): the wake branch also calls `fn` right after posted
+  jobs when the generation moved or a whole frame is pending (no `AnimationNeeded` there),
+  at most once per frame interval; the tick does not repeat it for the same generation
+  within that interval (`neededNote`). `fn` may call `RequestFrame` itself.
+- External pacing, on-demand rendering (v4.6, `core/loop/run.go`): a requested frame is
+  skipped when the generation equals the last drawn frame's, the loop holds no unconsumed
+  damage (`damagePending`: left by a frame skipped for want of a free surface), no whole
+  frame is pending and `AnimationNeeded` is false. Before, such a request drew a whole
+  frame (empty damage is not a partial frame). Without on-demand rendering every request
+  still gives a frame.
+- `widget.StepAnimationsLive(key, now)` (v4.6, `widget/base/anim.go`, `liveStart`): the
+  step of a running loop, `now` is the process clock. An animation first stepped within
+  `startSlack` (35 ms) after `Animate`/`AnimateOwned` starts its clock at creation, so its
+  first tick already has progress; otherwise at the step, as `StepAnimations` and
+  `StepAnimationsFor` always do (tests step with synthetic time). The engine loop
+  (`loopHost.StepAnimations`) uses it.
 - `ExternalSurface.SetOpaqueRegion` reaches the blit (`widget/base/externalsurface.go`,
   `drawBuffer`; `surfaceContent.splitFor`, `subtractRect`): for a buffer with
   `opaque=false` the visible part is split into the declared rectangles (blitted with
