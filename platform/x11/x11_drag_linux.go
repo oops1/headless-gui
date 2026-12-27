@@ -666,42 +666,15 @@ func (w *X11Window) dndActionEffect(a uint32) native.DragEffect {
 // ответа, разбираются на месте. nil — сервер вернул ошибку или соединение
 // закрыто. Вызывать только из горутины насоса.
 func (w *X11Window) x11RoundTrip(req []byte) []byte {
-	w.mu.Lock()
-	if w.conn == nil {
-		w.mu.Unlock()
+	seq, ok := w.x11SendSeq(req)
+	if !ok {
 		return nil
 	}
-	w.conn.Write(req)
-	w.seqNum++
-	w.mu.Unlock()
-
-	hdr := make([]byte, 32)
-	for i := 0; i < 4096; i++ { // предохранитель от бесконечного цикла
-		if !w.readFull(hdr) {
-			return nil
-		}
-		switch hdr[0] {
-		case 1:
-			extra := int(binary.LittleEndian.Uint32(hdr[4:8])) * 4
-			if extra == 0 {
-				return hdr
-			}
-			if extra > native.MaxDnDBytes {
-				w.x11Discard(extra)
-				return nil
-			}
-			tail := make([]byte, extra)
-			if !w.readFull(tail) {
-				return nil
-			}
-			return append(hdr, tail...)
-		case 0:
-			return nil
-		default:
-			w.handleX11Event(append([]byte(nil), hdr...))
-		}
+	reply, ok := w.x11AwaitReply(seq, native.MaxDnDBytes)
+	if !ok {
+		return nil
 	}
-	return nil
+	return reply
 }
 
 // x11GrabPointerSync захватывает указатель за окном (кнопки и движение —

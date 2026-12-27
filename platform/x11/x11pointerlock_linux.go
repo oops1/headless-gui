@@ -159,8 +159,9 @@ func (w *X11Window) x11SelectRaw() bool {
 	if !ok || vmaj < 2 {
 		return false
 	}
+	first := w.x11SyncBegin()
 	w.x11Send(xiSelectEventsRequest(major, w.rootWin, xiAllMasterDevices, xiRawMotionMask()))
-	if !w.x11SyncCheck() {
+	if !w.x11SyncCheck(first) {
 		return false
 	}
 	l.xiMajor, l.selected = major, true

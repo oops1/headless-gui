@@ -315,6 +315,11 @@ func (sv *ScrollView) Draw(ctx DrawContext) {
 		childCtx = sv.offsetContext(ctx, scrollX, scrollY)
 	}
 	for _, child := range sv.children {
+		// Скрытый ребёнок (SetVisible(false)) не рисуется, как у любого
+		// контейнера (drawChildren): свой цикл обхода эту проверку терял.
+		if !IsWidgetVisible(child) {
+			continue
+		}
 		shifted := child.Bounds().Add(image.Pt(-scrollX, -scrollY))
 		// Пропускаем невидимые элементы
 		if shifted.Max.Y < b.Min.Y || shifted.Min.Y > b.Max.Y {
@@ -790,7 +795,10 @@ func (sv *ScrollView) OnMouseMove(x, y int) {
 		hov := image.Pt(x, y).In(tr)
 		if hov != sv.thumbHovered {
 			sv.thumbHovered = hov
-			sv.Invalidate()
+			// Меняется цвет ползунка — и только он. Invalidate помечал
+			// устаревшим всё содержимое прокрутки и заявлял её целиком: проход
+			// курсора над ползунком перерисовывал каждого потомка.
+			sv.invalidateRect(sv.vbarRect())
 		}
 	}
 
@@ -798,7 +806,10 @@ func (sv *ScrollView) OnMouseMove(x, y int) {
 	// нет (ContentWidth уменьшили): иначе подсветка осталась бы залипшей.
 	if hov := sv.hbarThumbHitLocked(x, y); hov != sv.hthumbHovered {
 		sv.hthumbHovered = hov
-		sv.Invalidate()
+		// Полоса у нижнего края; если её уже нет, с ней ушла и подсветка —
+		// кадр со сменой ContentWidth заявлен сеттером.
+		b := sv.bounds
+		sv.invalidateRect(image.Rect(b.Min.X, b.Max.Y-sv.sbW(), b.Max.X, b.Max.Y))
 	}
 }
 

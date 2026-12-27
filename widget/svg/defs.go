@@ -157,10 +157,17 @@ func isContainerTag(local string) bool {
 	return false
 }
 
+// maxRefDepth — предел цепочки ссылок clipPath → mask → pattern → …, которые
+// строятся одна внутри другой. activeRef ловит только циклы, а цепочка без
+// цикла из сотен тысяч звеньев (файл под пределом размера) переполняла стек —
+// это падение recover не ловит.
+const maxRefDepth = 32
+
 // clipFor строит вырезку для элемента n, ссылающегося на clipPath id.
 func (b *builder) clipFor(id string, n *xnode, st inherited) *ClipPath {
 	cp := b.ids[id]
-	if cp == nil || !strings.EqualFold(cp.XMLName.Local, "clipPath") || b.shared.activeRef[cp] {
+	if cp == nil || !strings.EqualFold(cp.XMLName.Local, "clipPath") || b.shared.activeRef[cp] ||
+		len(b.shared.activeRef) >= maxRefDepth {
 		return nil
 	}
 	obb := false
@@ -180,6 +187,9 @@ func (b *builder) clipFor(id string, n *xnode, st inherited) *ClipPath {
 	}
 	if c, ok := b.shared.clips[key]; ok {
 		return c
+	}
+	if !b.shared.refBuild() {
+		return nil
 	}
 	b.shared.activeRef[cp] = true
 	defer delete(b.shared.activeRef, cp)
@@ -216,7 +226,8 @@ func (b *builder) clipFor(id string, n *xnode, st inherited) *ClipPath {
 // maskFor строит маску для элемента n, ссылающегося на mask id.
 func (b *builder) maskFor(id string, n *xnode, st inherited) *Mask {
 	mn := b.ids[id]
-	if mn == nil || !strings.EqualFold(mn.XMLName.Local, "mask") || b.shared.activeRef[mn] {
+	if mn == nil || !strings.EqualFold(mn.XMLName.Local, "mask") || b.shared.activeRef[mn] ||
+		len(b.shared.activeRef) >= maxRefDepth {
 		return nil
 	}
 	unitsOBB := true // maskUnits по умолчанию objectBoundingBox
@@ -237,6 +248,9 @@ func (b *builder) maskFor(id string, n *xnode, st inherited) *Mask {
 	key := maskKey{n: mn, m: st.transform, bb: bb.key()}
 	if m, ok := b.shared.masks[key]; ok {
 		return m
+	}
+	if !b.shared.refBuild() {
+		return nil
 	}
 	b.shared.activeRef[mn] = true
 	defer delete(b.shared.activeRef, mn)

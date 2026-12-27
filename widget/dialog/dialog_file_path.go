@@ -155,7 +155,7 @@ func (fd *FileDialog) filterExt() string {
 	if fd.filter < 0 || fd.filter >= len(fd.opts.Filters) {
 		return ""
 	}
-	for _, e := range fd.opts.Filters[fd.filter].Exts {
+	for _, e := range filterMasks(fd.opts.Filters[fd.filter].Exts) {
 		if e = normExt(e); e != "" {
 			return e
 		}
@@ -180,7 +180,7 @@ func normExt(e string) string {
 // фильтров.
 func hasExt(filters []FileFilter, ext string) bool {
 	for _, f := range filters {
-		for _, e := range f.Exts {
+		for _, e := range filterMasks(f.Exts) {
 			if n := normExt(e); n != "" && strings.EqualFold(n, ext) {
 				return true
 			}

@@ -354,7 +354,9 @@ const (
 )
 
 func (s *fmtsXServer) read(fixesVersion uint32, hasFixes bool) {
+	seq := uint16(0)
 	for {
+		seq++
 		hdr := make([]byte, 4)
 		if _, err := io.ReadFull(s.srv, hdr); err != nil {
 			return
@@ -375,12 +377,12 @@ func (s *fmtsXServer) read(fixesVersion uint32, hasFixes bool) {
 			if hasFixes {
 				r[8], r[9], r[10] = 1, fmtsFixesMajor, fmtsFixesFirst
 			}
-			s.out <- r
+			s.out <- x11StampSeq(r, seq)
 		case req[0] == fmtsFixesMajor && req[1] == 0: // XFixesQueryVersion
 			r := make([]byte, 32)
 			r[0] = 1
 			binary.LittleEndian.PutUint32(r[8:], fixesVersion)
-			s.out <- r
+			s.out <- x11StampSeq(r, seq)
 		case req[0] == 25: // SendEvent: окно разбудило само себя
 			s.out <- append([]byte(nil), req[12:44]...)
 		case req[0] == 24: // ConvertSelection: requestor, selection, target, property
@@ -414,7 +416,7 @@ func (s *fmtsXServer) read(fixesVersion uint32, hasFixes bool) {
 				binary.LittleEndian.PutUint32(r[16:], uint32(len(data)/4))
 				copy(r[32:], data)
 			}
-			s.out <- r
+			s.out <- x11StampSeq(r, seq)
 		}
 	}
 }

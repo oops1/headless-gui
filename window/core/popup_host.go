@@ -481,6 +481,13 @@ type popupRegionSetter interface {
 	BlitPopupRegion(img *image.RGBA, bands []image.Rectangle)
 }
 
+// popupBandsSkipper — бэкенд кроит окно сам и полосы закрашенной части ему не
+// нужны (Win32): считать их на каждый кадр попапа незачем — это проход по
+// всему кадру на горутине движка (0,1–0,3 мс на меню).
+type popupBandsSkipper interface {
+	PopupRegionIgnoresBands() bool
+}
+
 // blitPopup кладёт кадр в окно-попап и, если бэкенд умеет, выкраивает окно по
 // закрашенной части.
 //
@@ -495,7 +502,11 @@ func blitPopup(nw native.NativeWindow, img *image.RGBA) {
 		return
 	}
 	if rs, ok := nw.(popupRegionSetter); ok {
-		rs.BlitPopupRegion(img, engine.OpaqueBands(img))
+		var bands []image.Rectangle
+		if sk, ok := nw.(popupBandsSkipper); !ok || !sk.PopupRegionIgnoresBands() {
+			bands = engine.OpaqueBands(img)
+		}
+		rs.BlitPopupRegion(img, bands)
 		return
 	}
 	nw.BlitRGBA(img)

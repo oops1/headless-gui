@@ -252,7 +252,8 @@ func (w *X11Window) x11Discard(n int) {
 // x11GetProperty читает свойство property окна window (тип AnyPropertyType).
 // del — удалить свойство после чтения. Возвращает (тип, формат в битах, данные).
 // Вызывается из горутины насоса событий: reply читается синхронно, промежуточные
-// события диспатчатся на месте (как в x11ReloadKeyboardMapping).
+// события диспатчатся на месте, ответ сверяется по номеру последовательности
+// (x11Await).
 func (w *X11Window) x11GetProperty(window, property uint32, del bool) (uint32, int, []byte) {
 	delFlag := byte(0)
 	if del {
@@ -268,51 +269,34 @@ func (w *X11Window) x11GetProperty(window, property uint32, del bool) (uint32, i
 	binary.LittleEndian.PutUint32(req[16:20], 0)          // long-offset
 	binary.LittleEndian.PutUint32(req[20:24], 0x1FFFFFFF) // long-length (4-байтовых единиц)
 
-	w.mu.Lock()
-	w.conn.Write(req)
-	w.seqNum++
-	w.mu.Unlock()
-
-	hdr := make([]byte, 32)
-	for i := 0; i < 4096; i++ { // предохранитель от бесконечного цикла
-		if !w.readFull(hdr) {
-			return 0, 0, nil
-		}
-		switch hdr[0] {
-		case 1: // reply
-			format := int(hdr[1])
-			n := int(binary.LittleEndian.Uint32(hdr[4:8])) // длина значения в 4-байтовых единицах
-			typeAtom := binary.LittleEndian.Uint32(hdr[8:12])
-			nitems := int(binary.LittleEndian.Uint32(hdr[16:20]))
-			if n == 0 {
-				return typeAtom, format, nil
-			}
-			if propertyTooBig(n) { // пир заявил неправдоподобный размер
-				w.x11Discard(n * 4)
-				return 0, 0, nil
-			}
-			raw := make([]byte, n*4)
-			if !w.readFull(raw) {
-				return 0, 0, nil
-			}
-			valLen := nitems
-			switch format {
-			case 16:
-				valLen = nitems * 2
-			case 32:
-				valLen = nitems * 4
-			}
-			if valLen > len(raw) {
-				valLen = len(raw)
-			}
-			return typeAtom, format, raw[:valLen]
-		case 0: // error-пакет — запрос отвергнут
-			return 0, 0, nil
-		default: // обычное событие — обрабатываем на месте
-			if full, ok := w.x11CompleteEvent(hdr); ok && full != nil {
-				w.handleX11Event(full)
-			}
-		}
+	seq, ok := w.x11SendSeq(req)
+	if !ok {
+		return 0, 0, nil
 	}
-	return 0, 0, nil
+	// Предел — в словах, как его заявляет сервер: свойство длиннее выбрасывается.
+	reply, ok := w.x11AwaitReply(seq, native.MaxDnDBytes&^3)
+	if !ok {
+		return 0, 0, nil
+	}
+	format := int(reply[1])
+	typeAtom := binary.LittleEndian.Uint32(reply[8:12])
+	nitems := int(binary.LittleEndian.Uint32(reply[16:20]))
+	raw := reply[32:]
+	if len(raw) == 0 {
+		return typeAtom, format, nil
+	}
+	if propertyTooBig(len(raw) / 4) { // пир заявил неправдоподобный размер
+		return 0, 0, nil
+	}
+	valLen := nitems
+	switch format {
+	case 16:
+		valLen = nitems * 2
+	case 32:
+		valLen = nitems * 4
+	}
+	if valLen < 0 || valLen > len(raw) {
+		valLen = len(raw)
+	}
+	return typeAtom, format, raw[:valLen]
 }

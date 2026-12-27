@@ -22,8 +22,8 @@ func TestSaveFrames_LimitStops(t *testing.T) {
 	e.SetRoot(root)
 	e.SaveFrames(dir)
 	e.SaveFramesLimit(3)
-	// Без Start: кадры и правки виджета — из одной горутины.
-	go e.saveWorker()
+	// Без Start: кадры и правки виджета — из одной горутины. Запись
+	// запускает первый сохраняемый кадр.
 
 	for i := 0; i < 12; i++ {
 		root.Background = color.RGBA{R: uint8(i * 20), G: 40, B: 60, A: 255}
@@ -61,5 +61,27 @@ func TestSaveFrames_DefaultLimit(t *testing.T) {
 		if !e.saveAllowed() {
 			t.Fatal("нулевой лимит должен пропускать все кадры")
 		}
+	}
+}
+
+// После Stop кадр RenderOnce не шлёт снимок в закрытый канал, а снимок при
+// FormatBGRX отдаётся в порядке R,G,B,A.
+func TestSaveFrames_RenderOnceAfterStop(t *testing.T) {
+	testreset.Globals(t)
+	e := New(64, 64, 20)
+	e.SetTooltipsEnabled(false)
+	root := widget.NewPanel(color.RGBA{R: 200, G: 40, B: 60, A: 255})
+	root.SetBounds(image.Rect(0, 0, 64, 64))
+	e.SetRoot(root)
+	e.SaveFrames(t.TempDir())
+	e.SetPixelFormat(FormatBGRX)
+	if got := e.RenderOnce().RGBAAt(10, 10); got.R != 200 || got.B != 60 {
+		t.Fatalf("снимок при BGRX: %v, ждали R=200 B=60", got)
+	}
+	e.Stop()
+	for i := 0; i < 40; i++ {
+		root.Background = color.RGBA{R: uint8(i), G: 40, B: 60, A: 255}
+		e.Invalidate()
+		e.RenderOnce() // раньше — «send on closed channel» в половине прогонов
 	}
 }

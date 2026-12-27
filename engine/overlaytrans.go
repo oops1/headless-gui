@@ -226,6 +226,7 @@ func (e *Engine) ovtPrepare(canvas *Canvas, rects []image.Rectangle, all bool, l
 				rects = append(rects, tr.rest)
 			}
 		}
+		clear(t.list) // хвост не держит снимки завершённых переходов
 		t.list = t.list[:0]
 		t.canvas, t.format = canvas, canvas.Format()
 		t.settle = true

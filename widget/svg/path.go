@@ -120,7 +120,16 @@ type pathBuilder struct {
 
 	startX, startY float64 // начало текущего subpath
 	curX, curY     float64 // текущая точка
+
+	// curvePts — сколько точек уже дало разбиение кривых (см. maxCurvePoints).
+	curvePts int
 }
+
+// maxCurvePoints — предел точек, которые даёт разбиение кривых одного пути
+// (или одной фигуры). Допуск разбиения задан в единицах пользователя, и
+// кривая с координатами в миллиарды делится до упора — два миллиона точек на
+// кривую в двадцать байт. Сверх предела кривая заменяется хордой.
+const maxCurvePoints = 4 << 20
 
 func (b *pathBuilder) moveTo(x, y float64) {
 	b.flush()
@@ -144,8 +153,14 @@ func (b *pathBuilder) cubicTo(x1, y1, x2, y2, x, y float64) {
 	if !b.started {
 		b.moveTo(b.curX, b.curY)
 	}
+	if b.curvePts >= maxCurvePoints {
+		b.lineTo(x, y)
+		return
+	}
 	p0 := Point{b.curX, b.curY}
+	before := len(b.cur)
 	flattenCubic(p0, Point{x1, y1}, Point{x2, y2}, Point{x, y}, flattenTol, &b.cur, 0)
+	b.curvePts += len(b.cur) - before
 	b.curX, b.curY = x, y
 }
 

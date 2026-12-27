@@ -239,7 +239,7 @@ func (w *X11Window) x11SyncWMState() {
 		w.above.Store(x11StateHas(data, w.atomWMStateAbove))
 	}
 	if !full {
-		w.maximized = x11StateHas(data, w.atomWMStateMaxH) && x11StateHas(data, w.atomWMStateMaxV)
+		w.maximized.Store(x11StateHas(data, w.atomWMStateMaxH) && x11StateHas(data, w.atomWMStateMaxV))
 	}
 	changed := w.fs.on.Swap(full) != full
 	// Менеджер вернул окно в обычное состояние сам (двойной щелчок по

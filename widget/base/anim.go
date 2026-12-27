@@ -44,9 +44,12 @@ type Animation struct {
 	tick     func(t float64)
 
 	// started/start — ленивый старт: часы фиксируются на ПЕРВОМ Step,
-	// а не при регистрации (часы принадлежат движку).
+	// а не при регистрации (часы принадлежат движку). created — момент
+	// регистрации: с него часы идут у работающего цикла, если первый шаг
+	// пришёл сразу (liveStart).
 	started bool
 	start   time.Time
+	created time.Time
 
 	// owner/tag — для семантики CSS-transition: новая анимация с тем же
 	// (owner, tag) останавливает предыдущую. owner сравнивается по == .
@@ -193,6 +196,7 @@ func Animate(dur time.Duration, curve Easing, tick func(t float64)) *Animation {
 		duration: dur,
 		curve:    curve,
 		tick:     tick,
+		created:  time.Now(),
 	}
 	anim.add(a)
 	return a
@@ -226,6 +230,7 @@ func AnimateOwned(owner any, tag string, dur time.Duration, curve Easing, tick f
 		tick:     tick,
 		owner:    owner,
 		tag:      tag,
+		created:  time.Now(),
 	}
 	// Снимаем предыдущую с тем же (owner,tag) — в том числе родившуюся в
 	// текущем Step: она уже в active.
@@ -318,6 +323,32 @@ func (a animPhase) progress(now time.Time) (t float64, phaseDone bool, q int) {
 	return t, phaseDone, q
 }
 
+// startSlack — на сколько первый шаг может отстоять от создания анимации,
+// чтобы её часы пошли с создания: два кадра при шестидесяти в секунду.
+const startSlack = 35 * time.Millisecond
+
+// liveStart — с какого момента идут часы анимации, впервые попавшей в шаг
+// работающего цикла (StepAnimationsLive).
+//
+// Обычно это момент создания: анимацию заводит ввод (наведение, нажатие), шаг
+// приходит на ближайшем тике, и к нему часть времени уже прошла. Отсчёт с
+// самого шага отдавал первому шагу прогресс ноль — виджет не менялся, кадра
+// не было, и ответ на ввод опаздывал на целый кадр.
+//
+// Но только если шаг пришёл сразу: не раньше создания и не позже startSlack
+// после него. Иначе часы идут с шага, как шли всегда: анимация, заведённая
+// задолго до первого шага (движок ещё не запущен, цикл стоял), не должна
+// прыгнуть в конец.
+func liveStart(created, now time.Time) time.Time {
+	if created.IsZero() {
+		return now
+	}
+	if d := now.Sub(created); d >= 0 && d <= startSlack {
+		return created
+	}
+	return now
+}
+
 // StepAnimations продвигает все активные анимации к моменту now и возвращает
 // true, если после шага остались активные. Движок вызывает раз в кадр.
 //
@@ -333,7 +364,7 @@ func (a animPhase) progress(now time.Time) (t float64, phaseDone bool, q int) {
 // Шагает ВСЕ анимации, к какому бы циклу они ни были привязаны: для тестов и
 // приложений без движка. Движок зовёт StepAnimationsFor.
 func StepAnimations(now time.Time) bool {
-	return stepAnimations(stepAllKey{}, now)
+	return stepAnimations(stepAllKey{}, now, false)
 }
 
 // StepAnimationsFor — StepAnimations для одного цикла: продвигает анимации,
@@ -344,10 +375,26 @@ func StepAnimationsFor(key any, now time.Time) bool {
 	if key == nil {
 		return StepAnimations(now)
 	}
-	return stepAnimations(key, now)
+	return stepAnimations(key, now, false)
 }
 
-func stepAnimations(key any, now time.Time) bool {
+// StepAnimationsLive — StepAnimationsFor для РАБОТАЮЩЕГО цикла: now — часы
+// процесса (time.Now()), а не придуманное время.
+//
+// Разница одна. Анимация, заведённая только что (не больше пары кадров
+// назад), идёт с момента создания, а не с этого шага: её заводит ввод, шаг
+// приходит на ближайшем тике, и отсчёт с шага отдавал бы первому тику
+// прогресс ноль — ответ на ввод опаздывал бы на кадр. StepAnimations и
+// StepAnimationsFor заводят часы на самом шаге, каким бы ни было now: ими
+// шагают тесты и приложения со своим временем.
+func StepAnimationsLive(key any, now time.Time) bool {
+	if key == nil {
+		key = stepAllKey{}
+	}
+	return stepAnimations(key, now, true)
+}
+
+func stepAnimations(key any, now time.Time, live bool) bool {
 	_, all := key.(stepAllKey)
 	anim.mu.Lock()
 	if anim.stepping[key] || anim.stepping[stepAllKey{}] || (all && len(anim.stepping) > 0) {
@@ -375,11 +422,15 @@ func stepAnimations(key any, now time.Time) bool {
 		}
 		snapshot = append(snapshot, a)
 	}
-	// Лениво стартуем анимации, у которых ещё нет часов — старт = now.
+	// Лениво стартуем анимации, у которых ещё нет часов — старт = now; у
+	// работающего цикла — с создания, если оно было только что (liveStart).
 	for _, a := range snapshot {
 		if !a.started && !a.stopped {
 			a.started = true
 			a.start = now
+			if live {
+				a.start = liveStart(a.created, now)
+			}
 		}
 	}
 	// Поля, нужные для расчёта прогресса, снимаем ЗДЕСЬ, под мьютексом.

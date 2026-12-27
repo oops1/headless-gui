@@ -242,7 +242,7 @@ func (c *Conn) readLoop() {
 func (c *Conn) serveCall(h func(*Message) *Reply, msg *Message) {
 	var rep *Reply
 	if h != nil {
-		rep = h(msg)
+		rep = safeHandle(h, msg)
 	}
 	if rep == nil {
 		rep = &Reply{
@@ -267,6 +267,21 @@ func (c *Conn) serveCall(h func(*Message) *Reply, msg *Message) {
 	if err := c.send(out); err != nil && !c.closed.Load() {
 		fmt.Fprintf(os.Stderr, "dbus: не отправлен ответ на %s.%s: %v\n", msg.Interface, msg.Member, err)
 	}
+}
+
+// safeHandle зовёт обработчик вызова и превращает его панику в ответ-ошибку.
+// Тело вызова присылает чужой процесс на шине (скринридер, busctl): вызов с
+// пустым телом или не теми типами не должен ронять приложение.
+func safeHandle(h func(*Message) *Reply, msg *Message) (rep *Reply) {
+	defer func() {
+		if r := recover(); r != nil {
+			rep = &Reply{
+				ErrName: "org.freedesktop.DBus.Error.Failed",
+				ErrMsg:  fmt.Sprintf("%s.%s: %v", msg.Interface, msg.Member, r),
+			}
+		}
+	}()
+	return h(msg)
 }
 
 // readMessage читает одно сообщение целиком.

@@ -261,6 +261,23 @@ func (mb *MessageBox) ShowSeverity(caption, message string, severity DialogSever
 		}
 	})
 
+	// Escape и ✕ — тоже ответ: «Отмена», если такая кнопка есть, а у окна с
+	// одной кнопкой — она. Без этого «Сохранить перед закрытием?» закрывался
+	// по Escape, не сообщив ничего. У «Да/Нет» однозначного ответа нет — там
+	// по-прежнему молча.
+	if cancel, ok := mbCancelResult(btnDefs); ok {
+		dlg.CancelAction = func() {
+			// Сначала закрыть, потом отвечать — как у кнопок: обработчик
+			// нередко показывает следующий диалог, а у диалогов в своих окнах
+			// ОС владельцем нового стало бы окно, которое вот-вот закроется.
+			// Повторное закрытие движком после CancelAction безвредно.
+			mb.eng.CloseModal(dlg)
+			if onResult != nil {
+				onResult(cancel)
+			}
+		}
+	}
+
 	// Enter → кнопка по умолчанию (первая accent); Ctrl+C → дамп в буфер.
 	defResult, hasDefault := mbDefaultResult(btnDefs)
 	if hasDefault {
@@ -304,6 +321,19 @@ func mbBtnWidth(label string) int {
 }
 
 // mbDefaultResult возвращает результат кнопки по умолчанию (первая accent).
+// mbCancelResult — чем отвечает окно на Escape и ✕ (false — ничем).
+func mbCancelResult(defs []mbBtnDef) (MessageBoxResult, bool) {
+	for _, d := range defs {
+		if d.result == MBResultCancel {
+			return MBResultCancel, true
+		}
+	}
+	if len(defs) == 1 {
+		return defs[0].result, true
+	}
+	return 0, false
+}
+
 func mbDefaultResult(defs []mbBtnDef) (MessageBoxResult, bool) {
 	for _, d := range defs {
 		if d.accent {

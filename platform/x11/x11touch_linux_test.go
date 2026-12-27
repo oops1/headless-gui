@@ -48,8 +48,8 @@ func newFakeXServer(conn net.Conn) *fakeXServer {
 }
 
 func (s *fakeXServer) serve() {
-	pendingErr := false
-	for {
+	pendingErr, errSeq := false, uint16(0)
+	for seq := uint16(1); ; seq++ {
 		hdr := make([]byte, 4)
 		if _, err := io.ReadFull(s.conn, hdr); err != nil {
 			return
@@ -83,7 +83,9 @@ func (s *fakeXServer) serve() {
 			// Ответа нет; ошибка (если велено) уйдёт перед ответом на следующий
 			// запрос — как на настоящем сервере. Писать её сразу нельзя: net.Pipe
 			// синхронный, а клиент ещё пишет следующий запрос.
-			pendingErr = s.selectErr
+			// Ошибка несёт номер отвергнутого запроса: по нему проверка относит
+			// её к своим запросам.
+			pendingErr, errSeq = s.selectErr, seq
 			continue
 		case req[0] == 16: // InternAtom
 			n := int(binary.LittleEndian.Uint16(req[4:6]))
@@ -94,13 +96,13 @@ func (s *fakeXServer) serve() {
 			if pendingErr {
 				e := make([]byte, 32)
 				e[1] = 3 // BadWindow
-				s.conn.Write(e)
+				s.conn.Write(x11StampSeq(e, errSeq))
 				pendingErr = false
 			}
 		default:
 			continue
 		}
-		s.conn.Write(reply)
+		s.conn.Write(x11StampSeq(reply, seq))
 	}
 }
 

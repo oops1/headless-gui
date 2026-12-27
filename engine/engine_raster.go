@@ -50,11 +50,13 @@ func (e *Engine) InvalidateImageCache(src image.Image) {
 // Вызывать в любой момент; следующий кадр перерисуется целиком (Invalidate),
 // так как весь back-буфер теперь в другом порядке байт.
 func (e *Engine) SetPixelFormat(f PixelFormat) error {
-	e.bgGen.Add(1)
 	if f != FormatRGBA && f != FormatBGRX {
 		return fmt.Errorf("engine: SetPixelFormat: неизвестный формат %d", uint8(f))
 	}
 	e.frameMu.Lock() // буфер меняется — ждём конца текущего кадра
+	// Поколение — под замком кадра: идущий кадр не запомнит старый фон под
+	// новым номером.
+	e.bgGen.Add(1)
 	e.mu.Lock()
 	changed := e.canvas.SetPixelFormat(f, e.bgSrc)
 	e.mu.Unlock()

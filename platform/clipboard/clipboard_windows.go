@@ -12,6 +12,7 @@ package clipboard
 // «Preferred DropEffect» — копировать или переместить при вставке.
 
 import (
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -87,6 +88,11 @@ func init() {
 }
 
 func (c *winClipboard) GetText() string {
+	// Буфер обмена открывает ПОТОК ОС: горутина, переехавшая между открытием и
+	// закрытием, не смогла бы ни положить данные, ни закрыть буфер — и он
+	// оставался бы занят для всех программ.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	ret, _, _ := procOpenClipboard.Call(0)
 	if ret == 0 {
 		return ""
@@ -127,6 +133,8 @@ func (c *winClipboard) GetText() string {
 }
 
 func (c *winClipboard) SetText(s string) {
+	runtime.LockOSThread() // см. GetText: буфер открывает поток ОС
+	defer runtime.UnlockOSThread()
 	ret, _, _ := procOpenClipboard.Call(0)
 	if ret == 0 {
 		return
@@ -143,6 +151,8 @@ func (c *winClipboard) SetText(s string) {
 // один HTML без текста (Блокнот не вставит ничего), либо чужое содержимое.
 func (c *winClipboard) SetHTML(html, plain string) {
 	format := htmlFormat()
+	runtime.LockOSThread() // см. GetText: буфер открывает поток ОС
+	defer runtime.UnlockOSThread()
 	ret, _, _ := procOpenClipboard.Call(0)
 	if ret == 0 {
 		return
@@ -165,6 +175,8 @@ func (c *winClipboard) GetHTML() (string, bool) {
 	if format == 0 {
 		return "", false
 	}
+	runtime.LockOSThread() // см. GetText: буфер открывает поток ОС
+	defer runtime.UnlockOSThread()
 	ret, _, _ := procOpenClipboard.Call(0)
 	if ret == 0 {
 		return "", false
@@ -200,6 +212,8 @@ func (c *winClipboard) GetHTML() (string, bool) {
 // принято в Windows: Блокнот иначе показал бы их одной строкой.
 func (c *winClipboard) SetFiles(paths []string, cut bool) {
 	effect := dropEffectFormat()
+	runtime.LockOSThread() // см. GetText: буфер открывает поток ОС
+	defer runtime.UnlockOSThread()
 	ret, _, _ := procOpenClipboard.Call(0)
 	if ret == 0 {
 		return
@@ -222,6 +236,8 @@ func (c *winClipboard) SetFiles(paths []string, cut bool) {
 // страницу.
 func (c *winClipboard) GetFiles() ([]string, bool, bool) {
 	effect := dropEffectFormat()
+	runtime.LockOSThread() // см. GetText: буфер открывает поток ОС
+	defer runtime.UnlockOSThread()
 	ret, _, _ := procOpenClipboard.Call(0)
 	if ret == 0 {
 		return nil, false, false

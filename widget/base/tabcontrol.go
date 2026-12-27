@@ -230,7 +230,15 @@ func (tc *TabControl) RemoveTab(idx int) {
 		return
 	}
 	ReleaseChild(&tc.Base, tc.tabs[idx].Content)
-	tc.tabs = append(tc.tabs[:idx], tc.tabs[idx+1:]...)
+	last := len(tc.tabs) - 1
+	copy(tc.tabs[idx:], tc.tabs[idx+1:])
+	tc.tabs[last] = TabItem{} // хвост массива не держит контент удалённой вкладки
+	tc.tabs = tc.tabs[:last]
+	// Вкладка левее активной сдвигает номера: активной остаётся та же
+	// вкладка, а не её правая соседка.
+	if idx < tc.active {
+		tc.active--
+	}
 	if tc.active >= len(tc.tabs) {
 		tc.active = len(tc.tabs) - 1
 	}

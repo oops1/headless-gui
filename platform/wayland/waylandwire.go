@@ -2,6 +2,7 @@ package wayland
 
 import (
 	"encoding/binary"
+	"sync"
 )
 
 // waylandwire.go — чистая часть Wayland-протокола: сборка исходящих сообщений
@@ -89,6 +90,98 @@ func (m *wlMsg) putString(s string) *wlMsg {
 func (m *wlMsg) bytes() []byte {
 	binary.LittleEndian.PutUint16(m.buf[6:8], uint16(len(m.buf)))
 	return m.buf
+}
+
+// ─── Разбор строк событий ────────────────────────────────────────────────────
+
+// wlString читает строку из тела события; возвращает строку и смещение за ней.
+//
+// Тело присылает компоновщик, и верить его длинам нельзя: строка, которая не
+// помещается в тело (обрезанное или битое сообщение), читается как пустая, а
+// смещение становится концом тела — раньше такой срез ронял цикл событий
+// паникой. Вызывающий, которому нужны поля ПОСЛЕ строки, сверяет смещение с
+// длиной тела сам.
+func wlString(b []byte, off int) (string, int) {
+	if off < 0 || off > len(b)-4 {
+		return "", len(b)
+	}
+	n := binary.LittleEndian.Uint32(b[off : off+4])
+	off += 4
+	// Сравнение в uint64: на 32-битной платформе длина от 2 ГБ стала бы
+	// отрицательным int и прошла бы проверку.
+	if uint64(n) > uint64(len(b)-off) {
+		return "", len(b)
+	}
+	s := ""
+	if n > 0 {
+		s = string(b[off : off+int(n)-1]) // без NUL
+	}
+	off += (int(n) + 3) &^ 3
+	if off > len(b) {
+		off = len(b)
+	}
+	return s, off
+}
+
+// ─── Снятые источники данных ─────────────────────────────────────────────────
+
+// wlRetiredMax — сколько снятых источников помнить. Компоновщик подтверждает
+// удаление каждого (wl_display.delete_id), так что список живёт мгновения;
+// предел — на случай компоновщика, который подтверждений не шлёт.
+const wlRetiredMax = 64
+
+// wlRetiredSet — наши wl_data_source, которым уже отправлен destroy.
+//
+// Запросы и события идут навстречу друг другу: компоновщик мог отправить
+// wl_data_source.send до того, как увидел наш destroy, и это событие придёт
+// уже к «ничьему» объекту. Вместе с ним пришёл файловый дескриптор, и его
+// нужно закрыть — для этого окно и помнит снятые источники до подтверждения
+// удаления. Нулевое значение готово к работе.
+type wlRetiredSet struct {
+	mu  sync.Mutex
+	ids []uint32
+}
+
+// add запоминает снятый источник; самый старый сверх предела забывается.
+func (s *wlRetiredSet) add(id uint32) {
+	if id == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, v := range s.ids {
+		if v == id {
+			return
+		}
+	}
+	if len(s.ids) >= wlRetiredMax {
+		s.ids = append(s.ids[:0], s.ids[1:]...)
+	}
+	s.ids = append(s.ids, id)
+}
+
+// has сообщает, снят ли источник id и ещё не подтверждён удалённым.
+func (s *wlRetiredSet) has(id uint32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, v := range s.ids {
+		if v == id {
+			return true
+		}
+	}
+	return false
+}
+
+// remove забывает источник: компоновщик подтвердил удаление.
+func (s *wlRetiredSet) remove(id uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, v := range s.ids {
+		if v == id {
+			s.ids = append(s.ids[:i], s.ids[i+1:]...)
+			return
+		}
+	}
 }
 
 // ─── Разбор состояний xdg_toplevel.configure ─────────────────────────────────

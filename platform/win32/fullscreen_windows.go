@@ -192,7 +192,7 @@ func (w *Win32Window) enterFullscreen(monitor image.Rectangle) {
 	style, target := native.FullscreenEnterPlan(snap.Style, monitor)
 	// Флаг — до первого же сообщения от SetWindowPos: WM_SIZE не должен
 	// записать «не развёрнуто» поверх запомненного значения.
-	w.maximized = snap.Maximized
+	w.maximized.Store(snap.Maximized)
 	w.fs.on.Store(true)
 	w.setWindowStyle(style)
 	if target.Empty() { // монитор определить не удалось — остаёмся на месте

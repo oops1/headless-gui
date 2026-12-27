@@ -144,6 +144,9 @@ type richPiece struct {
 	off      int // смещение from от начала абзаца, в рунах
 	text     string
 	w        int
+	// rs — руны куска (срез рун рана, без копии). Жёсткий перенос режет по
+	// ним: перевод text в руны заново на каждой строке давал квадрат.
+	rs []rune
 }
 
 func (p richPiece) n() int { return p.to - p.from }
@@ -236,7 +239,7 @@ func (b *richBuilder) pieces(runs []RichRun) []richPiece {
 					j++
 				}
 			}
-			p := richPiece{kind: kind, run: ri, from: i, to: j, off: off + i, text: string(rs[i:j])}
+			p := richPiece{kind: kind, run: ri, from: i, to: j, off: off + i, text: string(rs[i:j]), rs: rs[i:j]}
 			if kind != rpBreak {
 				p.w = b.opt.M.TextWidth(p.text, size, font)
 			}
@@ -349,13 +352,20 @@ func (b *richBuilder) paragraph(pi int, p RichParagraph, baseOff int) ([]richLin
 
 // hardBreak укладывает слово шире строки, разрезая его по символам: строка
 // заполняется до отказа, остаток уходит на следующую.
+//
+// Остаток слова целиком не меряется и в строку не переводится, пока не
+// поместится в строку: слово в миллион символов (base64 без пробелов) иначе
+// мерилось и копировалось заново на каждой из десяти тысяч своих строк.
+// Влезает ли остаток целиком, отвечает fitPrefix — ширина префикса растёт с
+// длиной, так что «весь остаток не шире строки» и «префикс наибольшей длины
+// — весь остаток» одно и то же.
 func (st *richParaState) hardBreak(word []richPiece) {
 	b := st.b
 	for _, wp := range word {
 		font, size := b.runFace(st.p.Runs[wp.run])
-		rest := wp
+		rest, measured := wp, true // у остатка после разреза ширина и текст не посчитаны
 		for {
-			if st.curW+rest.w <= st.avail {
+			if measured && st.curW+rest.w <= st.avail {
 				st.place(rest)
 				break
 			}
@@ -368,29 +378,45 @@ func (st *richParaState) hardBreak(word []richPiece) {
 				k = 1 // даже один символ не лезет: берём его, иначе зациклимся
 			}
 			if k >= rest.n() {
+				if !measured {
+					rest.text = string(rest.rs)
+					rest.w = b.opt.M.TextWidth(rest.text, size, font)
+				}
 				st.place(rest)
 				break
 			}
 			head, tail := b.split(rest, k, font, size)
 			st.place(head)
 			st.finish(false, tail.off)
-			rest = tail
+			rest, measured = tail, false
 		}
 	}
 }
 
 // fitPrefix — наибольшее число рун от начала куска, ширина которых не больше
 // avail. Ширина префикса растёт с длиной, поэтому ищем двоичным поиском: на
-// строке в тысячу символов это десять измерений, а не тысяча.
+// строке в тысячу символов это десять измерений, а не тысяча. Верхнюю границу
+// поиска сначала нащупываем удвоением: начинать с середины всего куска значило
+// бы мерить половину слова ради строки в сотню символов.
 func (b *richBuilder) fitPrefix(pc richPiece, font string, size float64, avail int) int {
 	if avail <= 0 {
 		return 0
 	}
-	rs := []rune(pc.text)
+	rs := pc.rs
+	fits := func(n int) bool {
+		return b.opt.M.TextWidth(string(rs[:n]), size, font) <= avail
+	}
 	lo, hi := 0, len(rs)
+	for step := 16; step < len(rs); step *= 2 {
+		if !fits(step) {
+			hi = step - 1
+			break
+		}
+		lo = step
+	}
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
-		if b.opt.M.TextWidth(string(rs[:mid]), size, font) <= avail {
+		if fits(mid) {
 			lo = mid
 		} else {
 			hi = mid - 1
@@ -399,14 +425,14 @@ func (b *richBuilder) fitPrefix(pc richPiece, font string, size float64, avail i
 	return lo
 }
 
-// split разрезает кусок на два по k рун от начала.
+// split разрезает кусок на два по k рун от начала. У головы посчитаны текст и
+// ширина; у хвоста — только руны (см. hardBreak).
 func (b *richBuilder) split(pc richPiece, k int, font string, size float64) (richPiece, richPiece) {
-	rs := []rune(pc.text)
 	head, tail := pc, pc
-	head.text, head.to = string(rs[:k]), pc.from+k
-	tail.text, tail.from, tail.off = string(rs[k:]), pc.from+k, pc.off+k
+	head.rs, head.text, head.to = pc.rs[:k], string(pc.rs[:k]), pc.from+k
+	tail.rs, tail.text, tail.w = pc.rs[k:], "", 0
+	tail.from, tail.off = pc.from+k, pc.off+k
 	head.w = b.opt.M.TextWidth(head.text, size, font)
-	tail.w = b.opt.M.TextWidth(tail.text, size, font)
 	return head, tail
 }
 
@@ -424,18 +450,26 @@ func (b *richBuilder) buildLine(st *richParaState, hard bool) richLine {
 		seg    richSegment
 		runes  int
 		localS int // начало от начала абзаца
+		// parts — тексты кусков сегмента: склейка одна, в конце. Сложение
+		// строк на каждый кусок давало квадрат на длинной строке без переноса.
+		parts []string
 	}
 	var accs []acc
 	for _, pc := range placed {
 		if n := len(accs); n > 0 && accs[n-1].seg.RunIdx == pc.run &&
 			accs[n-1].localS+accs[n-1].runes == pc.off {
-			accs[n-1].seg.Run.Text += pc.text
+			accs[n-1].parts = append(accs[n-1].parts, pc.text)
 			accs[n-1].runes += pc.n()
 			continue
 		}
 		run := p.Runs[pc.run]
 		run.Text = pc.text
 		accs = append(accs, acc{seg: richSegment{RunIdx: pc.run, Run: run}, runes: pc.n(), localS: pc.off})
+	}
+	for i := range accs {
+		if a := &accs[i]; len(a.parts) > 0 {
+			a.seg.Run.Text += strings.Join(a.parts, "")
+		}
 	}
 
 	maxAsc, maxDesc := 0, 0

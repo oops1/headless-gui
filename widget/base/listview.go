@@ -98,7 +98,7 @@ func NewListView(items ...string) *ListView {
 		ThumbHoverBG:   win10.Accent,
 		ShowBorder:     true,
 		ItemHeight:     28,
-		items:          items,
+		items:          slices.Clone(items), // AddItem не должен дописывать в массив вызывающего
 		selected:       -1,
 		hoverIdx:       -1,
 		dragItem:       -1,
@@ -173,10 +173,7 @@ func (lv *ListView) isAtBottom() bool {
 		// Нет необходимости в скроллбаре — формально всегда «в конце».
 		return true
 	}
-	tol := lv.ItemHeight
-	if tol <= 0 {
-		tol = 1
-	}
+	tol := lv.itemH()
 	return lv.scrollY >= maxS-tol
 }
 
@@ -235,7 +232,7 @@ func (lv *ListView) Clear() {
 	lv.mu.Lock()
 	changed := len(lv.items) > 0 || lv.selected != -1 ||
 		lv.hoverIdx != -1 || lv.scrollY != 0
-	lv.items = lv.items[:0]
+	lv.items = nil
 	lv.selected = -1
 	lv.hoverIdx = -1
 	lv.scrollY = 0
@@ -304,11 +301,9 @@ const listReorderThreshold = 4
 // insertIndexAtLocked — позиция вставки (0..len) для координаты y: строка
 // делится пополам, и ниже середины строка встаёт уже под неё.
 func (lv *ListView) insertIndexAtLocked(y int) int {
-	if lv.ItemHeight <= 0 {
-		return 0
-	}
+	ih := lv.itemH()
 	rel := y - lv.bounds.Min.Y + lv.scrollY
-	idx := (rel + lv.ItemHeight/2) / lv.ItemHeight
+	idx := (rel + ih/2) / ih
 	if idx < 0 {
 		idx = 0
 	}
@@ -369,8 +364,19 @@ func (lv *ListView) applyReorderLocked(from, to int) int {
 	return final
 }
 
+// itemH — высота строки для расчётов. ItemHeight — открытое поле, и ноль в
+// нём (не заданная в разметке высота, структура, собранная без NewListView)
+// ронял отрисовку и хит-тест делением на ноль. Берётся умолчание
+// конструктора, как у VirtualizingItemsControl.
+func (lv *ListView) itemH() int {
+	if lv.ItemHeight <= 0 {
+		return 28
+	}
+	return lv.ItemHeight
+}
+
 func (lv *ListView) contentHeight() int {
-	return len(lv.items) * lv.ItemHeight
+	return len(lv.items) * lv.itemH()
 }
 
 func (lv *ListView) needsScrollbar() bool {
@@ -437,7 +443,7 @@ func (lv *ListView) itemIndexAt(x, y int) int {
 	if y < b.Min.Y || y >= b.Max.Y {
 		return -1
 	}
-	idx := (y - b.Min.Y + lv.scrollY) / lv.ItemHeight
+	idx := (y - b.Min.Y + lv.scrollY) / lv.itemH()
 	if idx >= 0 && idx < len(lv.items) {
 		return idx
 	}
@@ -470,36 +476,36 @@ func (lv *ListView) Draw(ctx DrawContext) {
 	restoreClip := PushClip(ctx, image.Rect(b.Min.X, b.Min.Y, b.Min.X+cw, b.Max.Y))
 
 	// Элементы
-	startIdx := scrollY / lv.ItemHeight
+	startIdx := scrollY / lv.itemH()
 	if startIdx < 0 {
 		startIdx = 0
 	}
-	endIdx := (scrollY + b.Dy()) / lv.ItemHeight
+	endIdx := (scrollY + b.Dy()) / lv.itemH()
 	if endIdx >= len(items) {
 		endIdx = len(items) - 1
 	}
 
 	for i := startIdx; i <= endIdx; i++ {
-		itemY := b.Min.Y + i*lv.ItemHeight - scrollY
-		if itemY+lv.ItemHeight < b.Min.Y || itemY > b.Max.Y {
+		itemY := b.Min.Y + i*lv.itemH() - scrollY
+		if itemY+lv.itemH() < b.Min.Y || itemY > b.Max.Y {
 			continue
 		}
 
 		// Фон элемента
 		if i == selected {
-			ctx.FillRectAlpha(b.Min.X, itemY, cw, lv.ItemHeight, lv.SelectColor)
+			ctx.FillRectAlpha(b.Min.X, itemY, cw, lv.itemH(), lv.SelectColor)
 		} else if i == hoverIdx {
-			ctx.FillRect(b.Min.X, itemY, cw, lv.ItemHeight, lv.HoverColor)
+			ctx.FillRect(b.Min.X, itemY, cw, lv.itemH(), lv.HoverColor)
 		}
 
 		// Текст
-		textY := itemY + (lv.ItemHeight-13)/2
+		textY := itemY + (lv.itemH()-13)/2
 		ctx.DrawText(items[i], b.Min.X+8, textY, lv.TextColor)
 	}
 
 	// Полоса вставки: куда встанет перетаскиваемая строка (GG-85).
 	if dragTo >= 0 {
-		y := b.Min.Y + dragTo*lv.ItemHeight - scrollY
+		y := b.Min.Y + dragTo*lv.itemH() - scrollY
 		if y < b.Min.Y+1 {
 			y = b.Min.Y + 1
 		}
@@ -560,7 +566,7 @@ func (lv *ListView) OnMouseButton(e MouseEvent) bool {
 			return false
 		}
 		old := lv.scrollY
-		step := 3 * lv.ItemHeight
+		step := 3 * lv.itemH()
 		if e.Button == MouseWheelUp {
 			lv.scrollY -= step
 		} else {
@@ -602,7 +608,7 @@ func (lv *ListView) OnMouseButton(e MouseEvent) bool {
 					btn := ClassicSBBtnH(lv.scrollbarWidth)
 					if e.Y < b.Min.Y+btn {
 						old := lv.scrollY
-						lv.scrollY -= lv.ItemHeight
+						lv.scrollY -= lv.itemH()
 						lv.clampScroll()
 						changed := lv.scrollY != old
 						lv.mu.Unlock()
@@ -613,7 +619,7 @@ func (lv *ListView) OnMouseButton(e MouseEvent) bool {
 					}
 					if e.Y >= b.Max.Y-btn {
 						old := lv.scrollY
-						lv.scrollY += lv.ItemHeight
+						lv.scrollY += lv.itemH()
 						lv.clampScroll()
 						changed := lv.scrollY != old
 						lv.mu.Unlock()
@@ -859,8 +865,8 @@ func (lv *ListView) OnKeyEvent(e KeyEvent) {
 
 // ensureVisible прокручивает список так, чтобы элемент idx был виден.
 func (lv *ListView) ensureVisible(idx int) {
-	itemTop := idx * lv.ItemHeight
-	itemBot := itemTop + lv.ItemHeight
+	itemTop := idx * lv.itemH()
+	itemBot := itemTop + lv.itemH()
 	viewH := lv.bounds.Dy()
 
 	if itemTop < lv.scrollY {

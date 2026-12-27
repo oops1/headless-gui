@@ -2,6 +2,7 @@ package webstream
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
@@ -62,6 +63,7 @@ type Server struct {
 
 	mu        sync.Mutex
 	clients   map[*wsConn]*client
+	pending   int         // рукопожатий в пути: место занято, клиента в карте ещё нет
 	composite *image.RGBA // текущее полное состояние экрана (физич. пиксели)
 	w, h      int
 
@@ -90,6 +92,9 @@ type Server struct {
 type client struct {
 	ch     chan outMsg
 	needKF bool // дельта потеряна, ждёт полный кадр
+	// needInit — холст сменил размер: перед полным кадром клиенту уходит
+	// новое msgInit.
+	needInit bool
 }
 
 // Stats — сводка по стриму (см. Server.Stats и HTTP-эндпойнт /stats).
@@ -156,6 +161,7 @@ func (s *Server) Run() {
 			continue
 		}
 		s.mu.Lock()
+		resized := s.resizeLocked(f.Width, f.Height)
 		for _, t := range f.Tiles {
 			s.applyTile(t)
 		}
@@ -171,7 +177,7 @@ func (s *Server) Run() {
 
 		s.mu.Lock()
 		s.bytes += int64(len(msg))
-		lost := false
+		lost := resized
 		for _, c := range s.clients {
 			if c.needKF {
 				lost = true
@@ -202,17 +208,69 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// resizeLocked подгоняет композит под размер холста, с которым пришёл кадр
+// (под s.mu). Движок меняет размер на ходу (SetScale, Resize), и тайлы нового
+// кадра лежат уже в новой сетке: в старый композит они не помещаются. Каждый
+// зритель получает новое msgInit и полный кадр. Нули — размер не указан.
+func (s *Server) resizeLocked(w, h int) bool {
+	if w <= 0 || h <= 0 || (w == s.w && h == s.h) {
+		return false
+	}
+	s.composite = image.NewRGBA(image.Rect(0, 0, w, h))
+	s.w, s.h = w, h
+	s.kfMsg, s.snapPNG = nil, nil
+	for _, c := range s.clients {
+		c.needKF, c.needInit = true, true
+	}
+	return true
+}
+
+// size — размер холста сейчас.
+func (s *Server) size() (w, h int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w, s.h
+}
+
 // sendKeyframes досылает полный кадр клиентам, потерявшим дельту.
 func (s *Server) sendKeyframes() {
+	// Полный кадр — это весь экран в PNG. Клиенту, у которого очередь всё ещё
+	// полна, отдать его некуда, а ждёт он на каждом кадре: без этой проверки
+	// один зритель с вставшей сетью заставлял кодировать экран заново каждый
+	// кадр, пока его не отцепит таймаут записи, и тормозил этим остальных.
+	s.mu.Lock()
+	ready := false
+	for _, c := range s.clients {
+		if c.needKF && cap(c.ch)-len(c.ch) >= c.kfSlots() {
+			ready = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if !ready {
+		return
+	}
 	kf, err := s.keyframeMsg()
 	if err != nil {
 		log.Printf("webstream: keyframe: %v", err)
 		return
 	}
 	s.mu.Lock()
+	var init []byte
 	for _, c := range s.clients {
-		if !c.needKF {
+		if !c.needKF || cap(c.ch)-len(c.ch) < c.kfSlots() {
 			continue
+		}
+		if c.needInit {
+			if init == nil {
+				init = s.encodeInit()
+			}
+			select {
+			case c.ch <- outMsg{op: opBinary, data: init}:
+				c.needInit = false
+			default:
+				continue
+			}
 		}
 		select {
 		case c.ch <- outMsg{op: opBinary, data: kf}:
@@ -223,12 +281,30 @@ func (s *Server) sendKeyframes() {
 	s.mu.Unlock()
 }
 
-// applyTile вносит тайл в композит (под s.mu).
+// kfSlots — сколько мест в очереди нужно клиенту под полный кадр.
+func (c *client) kfSlots() int {
+	if c.needInit {
+		return 2
+	}
+	return 1
+}
+
+// applyTile вносит тайл в композит (под s.mu). Тайл обрезается по композиту:
+// кадр, снятый под другой размер холста, не должен ронять рассылку.
 func (s *Server) applyTile(t output.DirtyTile) {
-	src := &image.RGBA{Pix: t.Data, Stride: t.W * 4, Rect: image.Rect(0, 0, t.W, t.H)}
-	for y := 0; y < t.H; y++ {
-		dstOff := s.composite.PixOffset(t.X, t.Y+y)
-		copy(s.composite.Pix[dstOff:dstOff+t.W*4], src.Pix[y*src.Stride:(y+1)*src.Stride])
+	if t.W <= 0 || t.H <= 0 || len(t.Data) < t.W*t.H*4 {
+		return
+	}
+	x0, y0 := max(t.X, 0), max(t.Y, 0)
+	x1, y1 := min(t.X+t.W, s.w), min(t.Y+t.H, s.h)
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	n := (x1 - x0) * 4
+	for y := y0; y < y1; y++ {
+		src := ((y-t.Y)*t.W + (x0 - t.X)) * 4
+		dst := s.composite.PixOffset(x0, y)
+		copy(s.composite.Pix[dst:dst+n], t.Data[src:src+n])
 	}
 }
 
@@ -258,15 +334,26 @@ func (s *Server) snapshotTiles() []output.DirtyTile {
 // keyframeMsg возвращает полный кадр из кэша либо кодирует его вне s.mu.
 func (s *Server) keyframeMsg() ([]byte, error) {
 	s.mu.Lock()
-	seq := s.frames
+	msg, tiles, seq := s.keyframeLocked()
+	s.mu.Unlock()
+	return s.keyframeEncode(msg, tiles, seq)
+}
+
+// keyframeLocked снимает полный кадр под s.mu: готовое сообщение из кэша либо
+// тайлы композита, которые keyframeEncode упакует уже вне замка.
+func (s *Server) keyframeLocked() (msg []byte, tiles []output.DirtyTile, seq int64) {
+	seq = s.frames
 	if s.kfMsg != nil && s.kfSeq == seq {
-		msg := s.kfMsg
-		s.mu.Unlock()
+		return s.kfMsg, nil, seq
+	}
+	return nil, s.snapshotTiles(), seq
+}
+
+// keyframeEncode упаковывает снимок keyframeLocked (вне s.mu) и кладёт его в кэш.
+func (s *Server) keyframeEncode(msg []byte, tiles []output.DirtyTile, seq int64) ([]byte, error) {
+	if msg != nil {
 		return msg, nil
 	}
-	tiles := s.snapshotTiles()
-	s.mu.Unlock()
-
 	msg, err := encodeTiles(tiles)
 	if err != nil {
 		return nil, err
@@ -279,8 +366,31 @@ func (s *Server) keyframeMsg() ([]byte, error) {
 	return msg, nil
 }
 
+// snapshotCached — снимок текущего кадра из кэша (nil — его нет).
+func (s *Server) snapshotCached() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snapPNG != nil && s.snapSeq == s.frames {
+		return s.snapPNG
+	}
+	return nil
+}
+
 // snapshotPNG возвращает холст одним PNG: кэш на кадр, кодирование вне s.mu.
-func (s *Server) snapshotPNG() ([]byte, error) {
+func (s *Server) snapshotPNG(ctx context.Context) ([]byte, error) {
+	if b := s.snapshotCached(); b != nil {
+		return b, nil
+	}
+	// Очередь — ДО копии холста: копия — это весь экран в памяти, и сотня
+	// одновременных запросов держала бы сотню копий, дожидаясь кодировщика.
+	select {
+	case s.snapSem <- struct{}{}: // не больше двух кодировок разом
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-s.snapSem }()
+
+	// Пока запрос ждал, тот же кадр мог закодировать сосед.
 	s.mu.Lock()
 	seq := s.frames
 	if s.snapPNG != nil && s.snapSeq == seq {
@@ -291,9 +401,6 @@ func (s *Server) snapshotPNG() ([]byte, error) {
 	snap := image.NewRGBA(s.composite.Rect)
 	copy(snap.Pix, s.composite.Pix)
 	s.mu.Unlock()
-
-	s.snapSem <- struct{}{} // не больше двух кодировок разом
-	defer func() { <-s.snapSem }()
 
 	var buf bytes.Buffer
 	if err := pngEncoder.Encode(&buf, snap); err != nil {
@@ -403,7 +510,7 @@ func encodeTiles(tiles []output.DirtyTile) ([]byte, error) {
 	return buf, nil
 }
 
-// encodeInit — сообщение с размером холста.
+// encodeInit — сообщение с размером холста (под s.mu).
 func (s *Server) encodeInit() []byte {
 	msg := make([]byte, 5)
 	msg[0] = msgInit
@@ -445,7 +552,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Текущее состояние холста одним PNG: удобно для скриншотов в
 		// документации, для мониторинга и для тестов, которым не нужен
 		// WebSocket.
-		b, err := s.snapshotPNG()
+		b, err := s.snapshotPNG(r.Context())
 		if err != nil {
 			http.Error(w, "encode failed", http.StatusInternalServerError)
 			return
@@ -465,13 +572,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	// Место занимается ДО рукопожатия: клиент попадает в карту только после
+	// него и после ожидания первого кадра, и без брони сколько угодно
+	// одновременных подключений проходили проверку лимита все разом.
 	s.mu.Lock()
-	full := len(s.clients) >= s.opts.MaxClients
+	full := len(s.clients)+s.pending >= s.opts.MaxClients
+	if !full {
+		s.pending++
+	}
 	s.mu.Unlock()
 	if full {
 		http.Error(w, "too many viewers", http.StatusServiceUnavailable)
 		return
 	}
+	reserved := true
+	defer func() {
+		if reserved {
+			s.mu.Lock()
+			s.pending--
+			s.mu.Unlock()
+		}
+	}()
 	ws, err := upgradeWS(w, r, wsConfig{
 		allowedOrigins: s.opts.AllowedOrigins,
 		readTimeout:    s.readTimeout,
@@ -496,9 +617,18 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		s.waitFirstFrame(time.Second)
 	}
 
+	// Клиент встаёт в рассылку и снимок холста снимается под ОДНИМ захватом
+	// замка: всё, что попадёт в его очередь, новее снимка и ляжет поверх.
+	// Раньше снимок снимался отдельно, а очередь после него вычищалась — и
+	// дельта кадра, пришедшего, пока полный кадр кодировался, пропадала: её
+	// область оставалась у зрителя старой до следующей перерисовки.
 	c := &client{ch: make(chan outMsg, clientQueueSize)}
 	s.mu.Lock()
+	s.pending--
+	reserved = false
 	s.clients[ws] = c
+	init := s.encodeInit()
+	kfMsg, kfTiles, kfSeq := s.keyframeLocked()
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -506,20 +636,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}()
 
-	kf, err := s.keyframeMsg()
+	kf, err := s.keyframeEncode(kfMsg, kfTiles, kfSeq)
 	if err != nil {
 		log.Printf("webstream: keyframe: %v", err)
 		return
 	}
-	// Дельты, накопленные до снимка, устарели — keyframe их перекрывает.
-	for drained := false; !drained; {
-		select {
-		case <-c.ch:
-		default:
-			drained = true
-		}
-	}
-	if err := ws.WriteMessage(opBinary, s.encodeInit()); err != nil {
+	if err := ws.WriteMessage(opBinary, init); err != nil {
 		return
 	}
 	if err := ws.WriteMessage(opBinary, kf); err != nil {

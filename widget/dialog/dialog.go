@@ -68,6 +68,11 @@ type Dialog struct {
 	// X11): корпус рисуется прямоугольным, иначе за скруглением виден фон.
 	// Ставит хост модальных окон (пакет window).
 	SquareCorners bool
+	// SystemFrame — диалог вынесен в окно ОС, которое само срезает углы и
+	// рисует рамку (Windows 11, DWM): корпус рисуется прямоугольным и без
+	// своего наружного контура — иначе на углах видна вторая дуга (GG-99).
+	// Ставит хост модальных окон (пакет window).
+	SystemFrame bool
 
 	// ShowLocaleIndicator — показывать индикатор текущей локали (напр. «EN»)
 	// в заголовке диалога. По умолчанию выключен (принятый дизайн — ✕).
@@ -381,7 +386,7 @@ func (d *Dialog) Draw(ctx base.DrawContext) {
 			base.FillTitleBar(ctx, image.Rect(b.Min.X, b.Min.Y, b.Max.X, b.Min.Y+d.TitleHeight), d.TitleBG)
 			d.drawTitleCaption(ctx)
 			if d.ShowLocaleIndicator {
-				base.DrawLocaleBadge(ctx, b.Max.X-8, b.Min.Y, d.TitleHeight, d.TitleColor)
+				base.DrawLocaleBadge(ctx, d.localeBadgeRight(true), b.Min.Y, d.TitleHeight, d.TitleColor)
 			}
 			ctx.DrawHLine(b.Min.X, b.Min.Y+d.TitleHeight, b.Dx(), d.BorderColor)
 		}
@@ -393,7 +398,7 @@ func (d *Dialog) Draw(ctx base.DrawContext) {
 
 	// Современный вид (принятый дизайн): скругление, мягкая тень, ✕.
 	cr := d.CornerRadius
-	if cr < 0 || d.SquareCorners {
+	if cr < 0 || d.SquareCorners || d.SystemFrame {
 		cr = 0
 	}
 
@@ -417,10 +422,12 @@ func (d *Dialog) Draw(ctx base.DrawContext) {
 		ctx.FillRect(b.Min.X, b.Min.Y+d.TitleHeight-cr, b.Dx(), cr, d.TitleBG)
 		d.drawTitleCaption(ctx)
 		if d.ShowLocaleIndicator {
-			base.DrawLocaleBadge(ctx, b.Max.X-dlgCloseSize-12, b.Min.Y, d.TitleHeight, d.TitleColor)
+			base.DrawLocaleBadge(ctx, d.localeBadgeRight(false), b.Min.Y, d.TitleHeight, d.TitleColor)
 		}
 	}
-	ctx.DrawRoundBorder(b.Min.X, b.Min.Y, b.Dx(), b.Dy(), cr, d.BorderColor)
+	if !d.SystemFrame {
+		ctx.DrawRoundBorder(b.Min.X, b.Min.Y, b.Dx(), b.Dy(), cr, d.BorderColor)
+	}
 
 	// Дети обрезаются по скруглённому корпусу: содержимое без отступа
 	// (SetContentPadding) и боковая панель, поднятая под верх, заливаются
@@ -465,6 +472,12 @@ func (d *Dialog) drawTitleCaptionOverNav(ctx base.DrawContext) {
 func (d *Dialog) SetShowCloseButton(v bool) {
 	d.ShowCloseButton = v
 	d.closeBtn.SetVisible(v)
+	// ✕ занимает место в блоке кнопок: соседние кнопки и начинка полосы
+	// стоят от неё, и без раскладки показанная ✕ ложилась бы на «развернуть».
+	if b := d.Base.Bounds(); !b.Empty() {
+		d.layoutSysButtons(b)
+		d.layoutTitleBar()
+	}
 }
 
 // syncCloseButtonVisible приводит видимость кнопки ✕ в соответствие текущему
@@ -472,8 +485,38 @@ func (d *Dialog) SetShowCloseButton(v bool) {
 // НАПРЯМУЮ трогает hidden, а не через SetVisible, поэтому не дёргает
 // Invalidate: это идемпотентная подстройка состояния, а не решение о
 // перерисовке (которое отдельно принимает SetShowCloseButton).
+//
+// Раскладка при смене видимости повторяется: ✕ занимает место в блоке кнопок
+// окна, и показанная прямой записью в поле она ложилась бы на «развернуть»
+// (SetShowCloseButton раскладывает сам, и сюда приходит уже с верной
+// видимостью).
 func (d *Dialog) syncCloseButtonVisible() {
+	if d.closeBtn.IsVisible() == d.ShowCloseButton {
+		return
+	}
 	base.SetHiddenQuiet(&d.closeBtn.Base, !d.ShowCloseButton)
+	if b := d.Base.Bounds(); !b.Empty() {
+		d.layoutSysButtons(b)
+		d.layoutTitleBar()
+	}
+}
+
+// localeBadgeRight — правый край значка раскладки клавиатуры в полосе
+// заголовка. С кнопками окна («свернуть»/«развернуть») значок стоит левее
+// всего блока кнопок в любой теме: место под него отведено там
+// (TitleBarContentBounds), а у правого края он оказывался под кнопками. Без
+// них координата прежняя: в классической теме — у края, в современной —
+// левее ✕.
+func (d *Dialog) localeBadgeRight(classic bool) int {
+	b := d.Base.Bounds()
+	switch {
+	case d.minBtn != nil:
+		return d.sysButtonsLeft() - 6
+	case classic:
+		return b.Max.X - 8
+	default:
+		return b.Max.X - dlgCloseSize - 12
+	}
 }
 
 // Children переопределяет Base.Children(): движок ходит по нему для
@@ -722,6 +765,10 @@ func (d *Dialog) SetTitle(s string) {
 		return
 	}
 	d.Title = s
+	// Начинка полосы (SetTitleBarContent) стоит сразу за подписью: без
+	// раскладки удлинившийся заголовок рисовался поверх неё до следующего
+	// SetBounds.
+	d.layoutTitleBar()
 	d.Invalidate()
 }
 

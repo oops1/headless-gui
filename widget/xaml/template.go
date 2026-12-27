@@ -8,8 +8,44 @@
 package xaml
 
 import (
+	"log"
 	"strings"
+	"sync"
 )
+
+// Пределы раскрытия шаблонов. Шаблон вправе содержать ContentControl с
+// шаблоном, в том числе с самим собой: тогда раскрытие не кончается, а при
+// двух таких ссылках в шаблоне растёт как 2^глубина — до общего предела
+// вложенности разметки (maxXAMLDepth) это 2^256 узлов. То же без всякого
+// цикла даёт шаблон с двумя ContentPresenter вокруг содержимого, в котором
+// снова такой же контрол. Поэтому пределов два: глубина вложенных раскрытий
+// и общее число узлов, порождённых шаблонами одного документа. Сверх предела
+// контрол остаётся нераскрытым.
+const (
+	maxTemplateDepth = 32
+	maxTemplateNodes = 200000
+)
+
+var templateLimitOnce sync.Once
+
+func logTemplateLimit(what string) {
+	templateLimitOnce.Do(func() {
+		log.Printf("xaml: ControlTemplate: %s — шаблон не раскрыт (ссылается на себя?)", what)
+	})
+}
+
+// countElements — число узлов поддерева el, но не больше limit+1 (дальше
+// считать незачем).
+func countElements(el *Element, limit int) int {
+	n := 1
+	for i := range el.Children {
+		if n > limit {
+			break
+		}
+		n += countElements(&el.Children[i], limit-n)
+	}
+	return n
+}
 
 // expandControlTemplate раскрывает ControlTemplate для ContentControl.
 // Возвращает true, если шаблон найден и применён (el заменён деревом шаблона).
@@ -20,6 +56,14 @@ func (env *xamlEnv) expandControlTemplate(el *Element) bool {
 	}
 	root := firstElementChild(tmpl)
 	if root == nil {
+		return false
+	}
+	if env.tmplDepth >= maxTemplateDepth {
+		logTemplateLimit("вложенность раскрытий больше предела")
+		return false
+	}
+	if env.tmplNodes > maxTemplateNodes {
+		logTemplateLimit("шаблоны породили слишком много узлов")
 		return false
 	}
 
@@ -37,6 +81,7 @@ func (env *xamlEnv) expandControlTemplate(el *Element) bool {
 
 	clone := cloneXElement(root)
 	applyTemplateNode(&clone, parent, content, contentText)
+	env.tmplNodes += countElements(&clone, maxTemplateNodes)
 
 	// Переносим layout-атрибуты контрола на корень шаблона (если не заданы).
 	for _, k := range []string{

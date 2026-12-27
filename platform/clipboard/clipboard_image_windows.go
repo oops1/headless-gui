@@ -19,6 +19,7 @@ package clipboard
 import (
 	"errors"
 	"image"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -84,6 +85,8 @@ func (c *winClipboard) SetImage(img image.Image) error {
 	plain := dib.EncodeDIB(snap)
 
 	format := pngFormat()
+	runtime.LockOSThread() // см. GetText: буфер открывает поток ОС
+	defer runtime.UnlockOSThread()
 	if !openClipboardRetry() {
 		return errors.New("widget: не удалось открыть буфер обмена")
 	}
@@ -105,6 +108,8 @@ func (c *winClipboard) SetImage(img image.Image) error {
 // целым.
 func (c *winClipboard) GetImage() (image.Image, bool) {
 	format := pngFormat()
+	runtime.LockOSThread() // см. GetText: буфер открывает поток ОС
+	defer runtime.UnlockOSThread()
 	if !openClipboardRetry() {
 		return nil, false
 	}

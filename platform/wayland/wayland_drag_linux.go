@@ -235,6 +235,7 @@ func (w *WaylandWindow) dragFinish(src uint32, effect native.DragEffect) {
 	d.id, d.body, d.done = 0, "", nil
 	d.iconSurf, d.iconBuf = 0, 0
 	d.mu.Unlock()
+	w.retired.add(src)
 	w.send(newWlMsg(src, wlDataSourceDestroy), -1)
 	w.dragIconDestroy(iconSurf, iconBuf)
 	if done != nil {

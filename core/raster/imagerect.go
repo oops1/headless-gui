@@ -388,5 +388,5 @@ func (c *Canvas) DrawImageRect(src image.Image, sr, dr image.Rectangle, f geom.I
 		c.rscr = &rectScratch{}
 	}
 	tmp := c.rscr.resampleRect(src, sr, pdr, vis, f)
-	c.blitOver(vis, tmp, tmp.Rect.Min)
+	c.blitImage(vis, tmp, tmp.Rect.Min, opaque)
 }

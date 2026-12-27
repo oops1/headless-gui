@@ -117,11 +117,52 @@ func Merge(base, ours, theirs []string, ignoreWS bool) []Chunk {
 		// Между прошлой точкой и этой стороны шли вразнобой.
 		add(unstable(base[b:s.base], ours[o:s.ours], theirs[t:s.theirs]))
 		// Сама точка: все три согласны.
-		lines := slices.Clone(base[s.base : s.base+s.n])
-		add(Chunk{Ours: lines, Base: lines, Theirs: lines})
+		for _, c := range stable(base[s.base:s.base+s.n], ours[s.ours:s.ours+s.n], theirs[s.theirs:s.theirs+s.n]) {
+			add(c)
+		}
 		b, o, t = s.base+s.n, s.ours+s.n, s.theirs+s.n
 	}
 	add(unstable(base[b:], ours[o:], theirs[t:]))
+	return out
+}
+
+// stable — блоки точки синхронизации: стороны идут вровень с базой. Без учёта
+// пробелов «вровень» не значит «побайтно равны», поэтому строка, в которой
+// сторона отличается от базы пробелами, уходит отдельным блоком: стороны в
+// нём как есть, в итог идёт правка той стороны, что отличается (раньше все
+// три заполнялись базой, и правка отступа пропадала из итога, а панели
+// показывали базу вместо текста сторон). Если пробелы в одной строке правили
+// обе стороны, берётся наша: сравнение без учёта пробелов конфликтом это не
+// считает. Строки, равные у всех трёх, идут общими блоками — правкой
+// подсвечиваются только отличающиеся.
+func stable(base, ours, theirs []string) []Chunk {
+	same := func(i int) bool { return ours[i] == base[i] && theirs[i] == base[i] }
+	var out []Chunk
+	for i := 0; i < len(base); {
+		j := i + 1
+		if same(i) {
+			for j < len(base) && same(j) {
+				j++
+			}
+			lines := slices.Clone(base[i:j])
+			out = append(out, Chunk{Ours: lines, Base: lines, Theirs: lines})
+		} else {
+			for j < len(base) && !same(j) {
+				j++
+			}
+			c := Chunk{Ours: slices.Clone(ours[i:j]), Base: slices.Clone(base[i:j]), Theirs: slices.Clone(theirs[i:j])}
+			for k := i; k < j; k++ {
+				if ours[k] == base[k] { // пробелы правили только они
+					if c.Merged == nil {
+						c.Merged = slices.Clone(c.Ours)
+					}
+					c.Merged[k-i] = theirs[k]
+				}
+			}
+			out = append(out, c)
+		}
+		i = j
+	}
 	return out
 }
 

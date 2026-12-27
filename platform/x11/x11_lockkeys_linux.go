@@ -275,11 +275,12 @@ func (w *X11Window) lkApply(cur, want keyboard.LockKeys) bool {
 	if affect == 0 {
 		return complete
 	}
+	first := w.x11SyncBegin()
 	w.x11Send(x11XkbLatchLockStateRequest(s.major, affect, locks))
 	// У запроса нет ответа, а ошибку сервер пришлёт вместо чего-то другого:
 	// проверяем отдельно (GetInputFocus), иначе она досталась бы следующему
 	// запросу и сбила бы разбор его ответа.
-	if !w.x11SyncCheck() {
+	if !w.x11SyncCheck(first) {
 		return false
 	}
 	got, ok := w.lkReadState()

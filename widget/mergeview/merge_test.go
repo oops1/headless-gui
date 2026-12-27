@@ -209,3 +209,32 @@ func TestMergeCoversAllThree(t *testing.T) {
 		}
 	}
 }
+
+// Без учёта пробелов строка «вровень с базой» может отличаться отступом.
+// Стороны показываются как есть, а правка одних пробелов не пропадает из
+// итога: раньше точка синхронизации целиком заполнялась базой.
+func TestMergeIgnoreWSKeepsSideText(t *testing.T) {
+	base := lines("a\nb\nc")
+	theirs := lines("a\n\tb\nc")
+
+	cs := Merge(base, base, theirs, true)
+	if n := Conflicts(cs); n != 0 {
+		t.Fatalf("конфликтов %d: %+v", n, cs)
+	}
+	if got := Result(cs, nil, StyleMerge, Labels{}); !slices.Equal(got, theirs) {
+		t.Fatalf("итог %q, хочу их отступ %q", got, theirs)
+	}
+	var side []string
+	for _, c := range cs {
+		side = append(side, c.Theirs...)
+	}
+	if !slices.Equal(side, theirs) {
+		t.Fatalf("панель их стороны %q, хочу %q", side, theirs)
+	}
+
+	// Наш отступ остаётся нашим, что бы ни было у них вровень с базой.
+	cs = Merge(base, theirs, base, true)
+	if got := Result(cs, nil, StyleMerge, Labels{}); !slices.Equal(got, theirs) {
+		t.Fatalf("итог %q, хочу наш отступ %q", got, theirs)
+	}
+}

@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/oops1/headless-gui/v4/internal/pixsimd"
 	"github.com/oops1/headless-gui/v4/output"
 	"github.com/oops1/headless-gui/v4/theme"
 	"github.com/oops1/headless-gui/v4/widget"
@@ -179,6 +180,8 @@ func newEngine(width, height, fps int, offscreen bool) *Engine {
 	// Шрифт по умолчанию — Roboto, если он есть в assets/fonts; иначе остаётся
 	// встроенный Go Regular.
 	e.canvas.SetDefaultFont("Roboto")
+	// Шрифты конструктора есть у каждого движка: вторичным их не копируем.
+	e.fontOps = nil
 	// Слой данных (биндинги/{Loc}/live-коллекции) и авто-damage виджетов
 	// сообщают об изменениях UI — нужно для рендера по запросу (см.
 	// invalidate.go). Регистрируемся в ШИРОКОВЕЩАТЕЛЬНОМ реестре приёмников:
@@ -468,7 +471,12 @@ func (e *Engine) SetBackgroundFile(path string) error {
 	if err != nil {
 		return fmt.Errorf("SetBackgroundFile %q: %w", path, err)
 	}
+	// Поколение фона — как у SetBackground: по нему тайловый растр сбрасывает
+	// кэш размытой подложки, иначе под «стеклом» оставался прежний фон.
 	e.frameMu.Lock() // фон читается blitBackground — меняем между кадрами
+	// Поколение — под замком кадра: идущий кадр не запомнит старый фон под
+	// новым номером.
+	e.bgGen.Add(1)
 	e.mu.Lock()
 	e.bgSrc = img
 	e.canvas.SetBackground(img)
@@ -487,7 +495,6 @@ func (e *Engine) SetBackgroundFile(path string) error {
 // когда пользователь взялся за окно. Изображение здесь не копируется — не
 // меняйте его после передачи.
 func (e *Engine) SetBackground(img image.Image) error {
-	e.bgGen.Add(1)
 	if img == nil {
 		return fmt.Errorf("engine: SetBackground: изображение nil (снять фон — ClearBackground)")
 	}
@@ -495,6 +502,9 @@ func (e *Engine) SetBackground(img image.Image) error {
 		return fmt.Errorf("engine: SetBackground: изображение пустое %v", b)
 	}
 	e.frameMu.Lock() // фон читается blitBackground — меняем между кадрами
+	// Поколение — под замком кадра: идущий кадр не запомнит старый фон под
+	// новым номером.
+	e.bgGen.Add(1)
 	e.mu.Lock()
 	e.bgSrc = img
 	e.canvas.SetBackground(img)
@@ -509,8 +519,10 @@ func (e *Engine) SetBackground(img image.Image) error {
 // Без него «просто тёмный рабочий стол» приходилось изображать растянутым
 // однопиксельным PNG — фон нельзя было ни задать из памяти, ни убрать.
 func (e *Engine) ClearBackground() {
-	e.bgGen.Add(1)
 	e.frameMu.Lock()
+	// Поколение — под замком кадра: идущий кадр не запомнит старый фон под
+	// новым номером.
+	e.bgGen.Add(1)
 	e.mu.Lock()
 	e.bgSrc = nil
 	e.canvas.ClearBackground()
@@ -526,9 +538,20 @@ const DefaultSaveFramesLimit = 10000
 // Вызывать до Start(). Кадры сохраняются, пока не исчерпан лимит
 // (DefaultSaveFramesLimit; изменяется через SaveFramesLimit).
 // Stop() дожидается записи всех оставшихся PNG перед возвратом.
+//
+// Вызов после Stop и повторный вызов при уже идущей записи не действуют:
+// запись привязана к одному запуску движка.
 func (e *Engine) SaveFrames(dir string) {
+	if e.lp.Stopped() || e.saveStarted.Load() {
+		return
+	}
 	e.saveDir = dir
-	e.saveCh = make(chan saveJob, 512)
+	// Очередь — снимки целого кадра: при 512 местах отставший кодировщик PNG
+	// держал до четырёх гигабайт на 1080p. Отправка всё равно блокирующая.
+	e.saveCh = make(chan saveJob, saveQueueDepth)
+	e.saveClosed = false
+	e.saveStart = sync.Once{}
+	e.saveStarted.Store(false)
 	e.saveDone = make(chan struct{})
 	e.saveLimit.Store(DefaultSaveFramesLimit)
 	e.saveCount.Store(0)
@@ -570,9 +593,10 @@ func (e *Engine) acquireSnap(r image.Rectangle) *image.RGBA {
 // fontName соответствует FontFamily в XAML (например "Segoe UI", "Roboto").
 // Шрифт будет использоваться виджетами через DrawTextFont.
 func (e *Engine) RegisterFont(fontName string, ttfData []byte) {
-	e.frameMu.Lock() // кэш шрифтов читается отрисовкой — меняем между кадрами
+	defer e.Invalidate() // удержанные списки команд нарисованы прежним шрифтом
+	e.frameMu.Lock()     // кэш шрифтов читается отрисовкой — меняем между кадрами
 	defer e.frameMu.Unlock()
-	e.canvas.RegisterFont(fontName, ttfData)
+	e.registerNamedLocked(fontName, ttfData)
 	widget.BumpTextMetricsRev() // замеры именем этого шрифта устарели
 }
 
@@ -628,6 +652,7 @@ func fontFamilyAlias(stem string) string {
 // RegisterFontDir регистрирует все шрифты из каталога (TTF/OTF) как именованные.
 // Вызывать до Start().
 func (e *Engine) RegisterFontDir(dir string) {
+	defer e.Invalidate()
 	e.frameMu.Lock()
 	defer e.frameMu.Unlock()
 	e.loadFontDirectory(dir)
@@ -641,6 +666,7 @@ func (e *Engine) SetDefaultFont(name string) bool {
 	defer e.frameMu.Unlock()
 	ok := e.canvas.SetDefaultFont(name)
 	if ok {
+		e.defaultFont = name        // для вторичных движков (CopyTextSettingsFrom)
 		widget.BumpTextMetricsRev() // ширины шрифтом по умолчанию изменились
 		e.Invalidate()
 	}
@@ -784,10 +810,12 @@ func (e *Engine) AvailableFonts() []string {
 // отсутствующих в основном шрифте (BUG-2). Fallback-шрифты применяются
 // в порядке регистрации после встроенного и системных. Вызывать до Start().
 func (e *Engine) RegisterFallbackFont(ttfData []byte) bool {
+	defer e.Invalidate() // руны-«тофу» на экране получают глифы
 	e.frameMu.Lock()
 	defer e.frameMu.Unlock()
 	ok := e.canvas.AddFallbackFont(ttfData)
 	if ok {
+		e.recordFontLocked(fontOp{fallback: true, data: hgtext.InternedFontData(ttfData)})
 		widget.BumpTextMetricsRev() // руны, которых не было, теперь имеют ширину
 	}
 	return ok
@@ -956,8 +984,20 @@ func (e *Engine) RenderOnce() *image.RGBA {
 	e.frameMu.Lock()
 	defer e.frameMu.Unlock()
 	out := image.NewRGBA(canvas.Front().Rect)
-	copy(out.Pix, canvas.Front().Pix)
+	copyFrontRGBA(out.Pix, canvas)
 	return out
+}
+
+// copyFrontRGBA копирует кадр холста в dst в порядке R,G,B,A. Буфер холста
+// при FormatBGRX хранит B и R переставленными, а снимок (RenderOnce, PNG из
+// SaveFrames) — *image.RGBA: без перестановки красное в нём выходило синим.
+func copyFrontRGBA(dst []byte, canvas *Canvas) {
+	src := canvas.Front().Pix
+	if canvas.Format() == FormatBGRX {
+		pixsimd.SwapRB(dst, src)
+		return
+	}
+	copy(dst, src)
 }
 
 // loopRunning — цикл кадров запущен и не остановлен: очередь Post разбирает
@@ -975,7 +1015,7 @@ func (e *Engine) Start() {
 	}
 	e.Invalidate() // гарантируем рендер первого кадра в любом режиме
 	if e.saveDir != "" {
-		go e.saveWorker()
+		e.startSaveWorker()
 	}
 	e.lp.Run()
 }
@@ -1012,17 +1052,19 @@ func (e *Engine) Stop() {
 	// Цикл: quit закрывается, таймеры гаснут до ожидания цикла (stopped уже
 	// выставлен, новые не заведутся), горутина цикла дожидается выхода.
 	e.lp.Halt()
-	started := e.lp.Started()
 	// Цикл кадра остановлен (done); RenderOnce с другой горутины держит
 	// frameMu — воркеры тайлового растра, кэш размытия и таблицы хэшей
 	// (tileframe.go) освобождаются под ним.
 	e.frameMu.Lock()
 	e.tr = nil
+	// Под frameMu: кадр RenderOnce после Stop не должен слать в закрытый канал.
+	closeSave := e.saveCh != nil && !e.saveClosed
+	e.saveClosed = true
 	e.frameMu.Unlock()
 	e.lp.CloseFrames()
-	if e.saveCh != nil {
+	if closeSave {
 		close(e.saveCh) // saveWorker дочитает оставшиеся задачи
-		if started {
+		if e.saveStarted.Load() {
 			<-e.saveDone // ждём пока все PNG записаны на диск
 		}
 	}
@@ -1417,6 +1459,20 @@ func (e *Engine) topModal() widget.ModalWidget {
 
 // ─── внутренние методы ───────────────────────────────────────────────────────
 
+// saveQueueDepth — сколько снимков кадра ждёт записи в PNG.
+const saveQueueDepth = 16
+
+// startSaveWorker запускает запись кадров, если она ещё не идёт. Зовут Start
+// и первый сохраняемый кадр: без Start (цикл RenderOnce) кадры раньше не
+// писались вовсе, а когда очередь заполнялась, очередной кадр вставал
+// навсегда.
+func (e *Engine) startSaveWorker() {
+	e.saveStart.Do(func() {
+		e.saveStarted.Store(true)
+		go e.saveWorker()
+	})
+}
+
 func (e *Engine) saveWorker() {
 	defer close(e.saveDone)
 	if err := mkdirAll(e.saveDir); err != nil {
@@ -1448,6 +1504,10 @@ func (e *Engine) renderFrame() output.Frame {
 	// frameMu гарантирует целостность канваса на время кадра; e.mu берётся
 	// лишь на мгновение — снять указатели. SetRoot/Root/события рендером
 	// больше не блокируются.
+	// Уведомление о панике кадра (SetOnPanic) уходит ПОСЛЕ снятия frameMu:
+	// обработчик — код потребителя, и любой его вызов движка под замком кадра
+	// (ShowModal с сообщением об ошибке, RenderOnce) вставал бы навсегда.
+	defer e.flushPanics()
 	e.frameMu.Lock()
 	defer e.frameMu.Unlock()
 	// Профиль движения (motionprofile.go): Draw заводит переходы, а кадр
@@ -1457,7 +1517,7 @@ func (e *Engine) renderFrame() output.Frame {
 	}
 	// Граница кадра (failure.go): паника в Draw любого виджета ловится здесь,
 	// кадр не отдаётся (нулевой Frame), следующий — полный.
-	defer e.guard("Draw")()
+	defer e.guardFrame("Draw")()
 	e.stats.frames.Add(1)
 	drawStart := time.Now()
 
@@ -1822,10 +1882,11 @@ func (e *Engine) renderFrame() output.Frame {
 // saveFrame отдаёт кадр на запись в PNG (SetSaveFrames), если он что-то
 // изменил.
 func (e *Engine) saveFrame(canvas *Canvas, seq uint64, tiles []output.DirtyTile) {
-	if e.saveDir != "" && len(tiles) > 0 && e.saveAllowed() {
+	if e.saveDir != "" && !e.saveClosed && len(tiles) > 0 && e.saveAllowed() {
+		e.startSaveWorker()
 		// Снимаем копию front-буфера СЕЙЧАС, пока он актуален.
 		snap := e.acquireSnap(canvas.Front().Rect)
-		copy(snap.Pix, canvas.Front().Pix)
+		copyFrontRGBA(snap.Pix, canvas)
 		path := filepath.Join(e.saveDir, fmt.Sprintf("frame_%06d.png", seq))
 		// Отправка блокирующая (все кадры сохраняются), но не переживает Stop:
 		// иначе при остановке с полным буфером рендер и Stop ждали бы друг друга.

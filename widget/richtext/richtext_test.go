@@ -934,3 +934,13 @@ func TestRichText_ConcurrentUse(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+// Тройной щелчок в пустом документе: абзацев нет, выделять нечего — раньше
+// это было обращение за границы среза.
+func TestRichText_TripleClickEmptyDocument(t *testing.T) {
+	rt := newRT(300, 100)
+	rtClick(rt, 10, 8, 3)
+	if got := rt.SelectedText(); got != "" {
+		t.Fatalf("в пустом документе выделено %q", got)
+	}
+}

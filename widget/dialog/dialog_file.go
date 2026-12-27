@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -31,20 +32,78 @@ type FileFilter struct {
 	Exts  []string
 }
 
+// match сообщает, проходит ли имя файла фильтр. Регистр не учитывается.
+//
+// Расширение принимается в тех же видах, что и при подстановке в имя
+// сохраняемого файла (normExt): «.txt», «txt», «*.txt», несколько масок в
+// одной строке через «;» («*.jpg;*.jpeg»); «*», «*.*», «.*» — все файлы.
+// Раньше понималось только «.txt»: с «*.txt» список был пуст (хотя «Сохранить»
+// с тем же фильтром дописывал расширение), а «txt» пропускал «mytxt».
+// Маска с «*» или «?» не в начале («report*.csv») сверяется с именем целиком.
+// «?», «[» и «\» при этом могут быть и обычными буквами имени: маска без
+// звёздочки внутри, не подошедшая как шаблон, сверяется ещё и как буквальное
+// окончание имени («[1].txt» для file[1].txt) — так было до масок.
+//
+// Что проходило до масок, проходит и теперь: имя файла целиком («Makefile»,
+// «id_rsa»), окончание имени с точкой внутри («go.mod», «CMakeLists.txt»,
+// «_test.go» для foo_test.go) и пустая строка в списке — все файлы. Одно
+// отличие — слово без точки и без знаков шаблона («txt»): это расширение или
+// имя целиком, а не любое окончание имени.
 func (f FileFilter) match(name string) bool {
-	if len(f.Exts) == 0 {
-		return true
+	for _, e := range f.Exts {
+		if e == "" {
+			return true // пустая маска — все файлы
+		}
+	}
+	masks := filterMasks(f.Exts)
+	if len(masks) == 0 {
+		return true // пустой список — все файлы
 	}
 	lower := strings.ToLower(name)
-	for _, e := range f.Exts {
-		if e == "*" || e == ".*" {
+	for _, m := range masks {
+		m = strings.ToLower(m)
+		if m == "*" || m == "*.*" || m == ".*" {
 			return true
 		}
-		if strings.HasSuffix(lower, strings.ToLower(e)) {
+		suffix := strings.TrimPrefix(m, "*")
+		switch {
+		case strings.ContainsAny(suffix, `*?[\`):
+			if ok, err := path.Match(m, lower); err == nil && ok {
+				return true
+			}
+			if strings.Contains(suffix, "*") {
+				continue // звёздочка внутри — однозначно шаблон
+			}
+			// «?», «[», «\» бывают и буквами имени, а шаблон с ними — и
+			// вовсе негодным («[a-»): тогда это буквальное окончание.
+		case suffix == m && !strings.HasPrefix(m, "."):
+			if lower == m {
+				return true // имя файла целиком: «Makefile», «go.mod»
+			}
+			if !strings.Contains(m, ".") {
+				suffix = "." + m // «txt» — расширение, а не окончание имени
+			}
+			// С точкой внутри — окончание имени, как было: «_test.go».
+		}
+		if strings.HasSuffix(lower, suffix) {
 			return true
 		}
 	}
 	return false
+}
+
+// filterMasks раскладывает расширения фильтра на отдельные маски: строка может
+// нести несколько через «;», как в системных диалогах. Пустые выбрасываются.
+func filterMasks(exts []string) []string {
+	var out []string
+	for _, e := range exts {
+		for _, m := range strings.Split(e, ";") {
+			if m = strings.TrimSpace(m); m != "" {
+				out = append(out, m)
+			}
+		}
+	}
+	return out
 }
 
 // FilePlace — дополнительное «место» боковой панели (например, сетевая шара).
@@ -477,6 +536,8 @@ func (fd *FileDialog) addBottomButtons(mb *MessageBox, dlg *Dialog, dlgW, dlgH i
 
 	dlg.DefaultAction = fd.confirm
 	dlg.CancelAction = func() {
+		// Сначала закрыть, потом отвечать (см. MessageBox).
+		mb.eng.CloseModal(dlg)
 		if fd.onResult != nil {
 			fd.onResult("", false)
 		}

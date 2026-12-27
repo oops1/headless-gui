@@ -205,6 +205,15 @@ ww.SetFrameColor(color.RGBA{R: 0x3C, G: 0x3C, B: 0x3C, A: 255})
 `SetFrameColor` pins the color over the theme: switching themes does not reset
 it. A zero alpha returns the window to the theme color.
 
+**OS frame (Windows 11).** There DWM cuts the window corners and draws a 1 px
+frame itself. The engine window then gets `SystemFrame` (set by the `window`
+package): the body is drawn square and without its own outer contour — otherwise
+a second arc shows at the corners. The color from `SetFrameColor` or the theme goes
+to the DWM frame (dimmed for an inactive window); with no color the frame is the
+system one. A maximized window, Windows 10, X11 and the engine's own shadow keep
+the engine contour. A dialog moved into its own OS window behaves the same
+(`Dialog.SystemFrame`).
+
 ### Panel
 
 Container with background, border, rounded corners, background image, and built-in window title bar.
@@ -1086,6 +1095,27 @@ tw.Tree.CollapseItem(item)
 tw.Tree.ToggleExpand(item)
 ```
 
+Selection and structure edits. Removing a selected node (`SetRoots`,
+`ClearRoots`, editing `Children`) does not drop the selection at once: the
+reconciliation is deferred to the next row rebuild (draw, input, query).
+Rebuilding with the same nodes keeps the selection and fires nothing. If the
+node is gone, it leaves the set, and `OnSelectedItemChanged` /
+`OnSelectionChanged` arrive after the frame, from the engine queue — the
+handler may call the engine and show dialogs. Before the reconciliation
+`SelectedItem`, `SelectedItems` and `IsItemSelected` already skip removed nodes.
+
+`TreeViewWidget` delivers these events itself. Two methods are for code that
+draws the `treeview.TreeView` core without it (v4.6):
+
+```go
+tw.Tree.HasPendingSelection() bool // a selection event is waiting to be fired
+tw.Tree.FlushSelection()           // fire it now; a no-op when nothing waits
+```
+
+Call `FlushSelection` on the UI thread outside frame drawing (drawing runs
+under the frame lock, and a handler calling the engine would hang). Without the
+call the event arrives on the next input.
+
 Events:
 
 ```go
@@ -1129,6 +1159,11 @@ tw.Tree.SetItemsSource(coll)
 Keyboard: ↑/↓ navigation, ←/→ collapse/expand and parent/child traversal, Home/End, PageUp/PageDown, Enter/Space toggle + invoke.
 
 Mouse: click to select, double-click to expand/collapse, click arrow zone to toggle.
+
+Mouse capture (v4.6): `TreeViewWidget.WantsCapture` takes the mouse on a press
+on the scrollbar and — with `CanUserDragNodes` — on a node, so a release outside
+the tree still reaches it: the thumb does not stick to the cursor, and a node is
+not dropped the next time the mouse enters the tree.
 
 In XAML:
 
@@ -1886,6 +1921,34 @@ too, or its engine would keep running and its OS window would stay on screen.
 
 `OpenWindow` may be called from anywhere, including a button handler:
 creating the window is marshalled to the right thread by itself.
+
+A closed second window is torn down completely — by the × button, by its own
+`Close` or together with the main window, it makes no difference: its engine
+is stopped (do not call `Stop` yourself), dialogs and floating panes in their
+own OS windows are removed, subscriptions are dropped. It cannot be opened
+again: a new window needs a new `Window` and a new engine.
+
+```go
+// A window "on demand": a new one every time.
+openSettings := func() {
+    eng := engine.New(600, 400, 30)
+    eng.SetRoot(buildSettingsUI())
+    eng.Start()
+    if err := win.OpenWindow(window.New(eng, "Settings")); err != nil {
+        eng.Stop() // the window did not open — stop the engine yourself
+    }
+}
+```
+
+`OpenWindow` returns an error in three cases: the opening window has not been
+created yet (a call before `Run`), it is already closed or closing, or the OS
+window could not be created. On a closed window the call does not wait and
+answers with the error at once. If the opening window closed while the second
+one was being created, the second one is not left behind: it is closed and
+torn down, and `OpenWindow` returns the error.
+
+A second window can open a third the same way; closing a window closes every
+window it opened.
 
 **Title and closing.** The title changes on the fly — both in the strip the
 engine draws and in the taskbar:
@@ -3078,6 +3141,16 @@ eng.SetDefaultFont("Roboto")
 <TextBlock FontFamily="Roboto" FontSize="16"/>
 ```
 
+**Dialogs in their own windows (v4.5).** A dialog or a floating pane moved
+into its own OS window is drawn by a separate engine. Since v4.5 it gets the
+window engine's text settings at creation: fonts the application registered
+(`RegisterFont*`, `RegisterFallbackFont*`, a replaced `widget.BuiltinFontBold`),
+the default font, `SetDPI`, the text quality layer and the application's
+`SetTextSubpixel`. Before, such a dialog drew text in Roboto with the default
+layer. Settings changed on the window later do not reach an already open
+dialog (except the "text as in the system" mode). For your own secondary
+engines use `eng.CopyTextSettingsFrom(main)`.
+
 ### Font metrics
 
 Ascent, descent and line gap lived only inside the engine — `DrawText` sets
@@ -3158,11 +3231,26 @@ eng.SetTextQuality(engine.TextQuality{}) // the previous look, byte for byte
 eng.SetTextHintingX(false)                // only the horizontal snapping off
 ```
 
-- Stem widths are rounded to whole pixels (up from a 0.4 fraction), and stems
-  close to the font's standard width at that size (taken from `l`) get the
-  same width: the letters of a line have one weight.
-- Stems with an equal step (`Ш`, `ш`, `m`, `п`) are placed as a row with one
-  rounded step — the counters are equal.
+**If the application already calls `SetTextQuality` with the v3.42 recipe**
+(`TextQuality{Hinting: true, Contrast: …}`), horizontal snapping is **not
+turned on** for it: an explicit call sets the whole layer, and `HintingX` is
+not in it. After moving to v4.4 the text of such an application looks as
+before. Remove the call or replace it:
+
+```go
+eng.SetTextQuality(engine.DefaultTextQuality())         // the engine default layer
+// or add the field: TextQuality{Hinting: true, HintingX: true, Contrast: …}
+```
+
+- Stems close to the font's standard width at that size (taken from `l`) get
+  the same width: the letters of a line have one weight. A width within
+  ~0.1 px of a whole number of pixels (at least one) is rounded to it, and
+  the stem is placed on whole pixels; any other width is **kept** and only
+  the left edge goes to a pixel boundary — one solid column and one grey
+  (since v4.5: v4.4 rounded 1.3 px stems of Go Regular 10 pt down to 1 px and
+  the text got thin and sparse, Go.Git GG-98).
+- Stems with an equal step (`Ш`, `ш`, `m`, `п`) of whole width are placed as
+  a row with one rounded step — the counters are equal.
 - Advances, kerning and line widths **do not change** — layout stays the
   same; a glyph moves inside its cell by less than a pixel (a stem by at most
   half a pixel, in a row of equal stems up to 3/4 px, plus up to 1/4 px
@@ -3177,6 +3265,31 @@ eng.SetTextHintingX(false)                // only the horizontal snapping off
 
 Programs with golden snapshots of text must re-record them after moving to
 v4.4 (or restore the previous look with `SetTextQuality(engine.TextQuality{})`).
+
+**Text as in the system (v4.5).** The subpixel layer matches Windows ClearType
+on the same font by the numbers, but the engine does not turn it on itself: it
+is right only on a monitor with a known subpixel order and harmful in a remote
+session. The OS knows that, and the window can ask it:
+
+```go
+win := window.New(eng, "Go.Git")
+win.SetTextQualityFromSystem(true) // before Run: the layer is set before the first frame
+```
+
+- ClearType on and a local session — `TextQuality{Hinting, HintingX, LCD}` with
+  the subpixel order from the ClearType Text Tuner (RGB or BGR);
+- grayscale smoothing, smoothing off, a remote session (RDP) or a platform
+  that does not know the setting (Linux, macOS) — `engine.DefaultTextQuality()`.
+
+The layer follows changes live: the user toggles ClearType, connects to the same
+session over RDP or comes back to their own monitor. It also reaches dialogs and
+floating panes in their own OS windows (since v4.5 their engines take the fonts
+and the text quality layer from the window — the application's explicit
+`SetTextQuality` too).
+`window.TextQualityFor(tr)` is the same rule as a function,
+`win.SystemTextRendering()` — the OS setting now. Turning it off (`false`) stops
+watching and keeps the layer; an explicit `SetTextQuality` after turning it on
+holds until the next change in the OS.
 
 ---
 
@@ -5602,6 +5715,16 @@ eng.SetOnFrameNeeded(func() {   // there is something to draw and no frame is re
 The call comes on the engine's goroutine, at most once per frame interval, and
 repeats while the damage is undrawn and no frame is requested: answer at once
 or later, when a buffer frees up. Under ticker pacing there is no call.
+
+Since v4.6 the call about damage declared by a posted job (`Post`: input, a
+hover) comes right after that job rather than on the next tick, so the answer
+to input does not wait up to a whole frame interval. A frame requested when
+nothing has changed since the last one is not produced under on-demand
+rendering: asking for a frame "just in case" costs nothing. An animation made a
+moment ago runs, in a running engine, from the moment it was made rather than
+from its first step: its very first step is visible. A loop of your own on top
+of `widget.StepAnimationsFor` gets the same from
+`widget.StepAnimationsLive(key, time.Now())`.
 
 #### A whole frame on request (v4.3)
 

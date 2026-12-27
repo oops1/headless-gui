@@ -205,6 +205,7 @@ func (c *wlClipboard) Cleanup() {
 		return
 	}
 	if src != 0 {
+		c.w.retired.add(src)
 		c.w.send(newWlMsg(src, wlDataSourceDestroy), -1)
 	}
 	v.Drop()
@@ -240,6 +241,9 @@ func (c *wlClipboard) setSelection(s, html string, files []string, cut bool, img
 	oldVirt.Drop()
 
 	if old != 0 {
+		// send для старого источника ещё может быть в пути: его дескриптор
+		// закроет цикл событий (wlRetiredSet).
+		w.retired.add(old)
 		w.send(newWlMsg(old, wlDataSourceDestroy), -1)
 	}
 	w.send(newWlMsg(w.dataDevMgrID, wlDataDevMgrCreateDataSource).putUint(id), -1)
@@ -547,6 +551,7 @@ func (c *wlClipboard) handleSourceCancelled(source uint32) {
 	}
 	c.mu.Unlock()
 	if ours {
+		c.w.retired.add(source)
 		c.w.send(newWlMsg(source, wlDataSourceDestroy), -1)
 		virt.Drop()
 	}

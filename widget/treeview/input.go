@@ -22,18 +22,39 @@ func (tv *TreeView) OnMouseButtonMod(x, y int, button, pressed int, shift, ctrl 
 
 	b := tv.bounds
 	pt := image.Pt(x, y)
+	isPressed := pressed != 0
+
+	// Отпускание завершает начатое где бы оно ни случилось: кнопку отпускают
+	// и за границами дерева (хост с захватом мыши доставляет такое событие
+	// сюда же). Раньше оно отбрасывалось проверкой границ, и ползунок
+	// продолжал ездить за мышью с отпущенной кнопкой, а нажатый узел
+	// «перетаскивался» при следующем заходе курсора в дерево.
+	if !isPressed {
+		if tv.thumbDragging {
+			tv.thumbDragging = false
+			tv.markRectDirty(tv.scrollbarRect()) // ползунок гаснет
+			tv.cancelNodeDrag()
+			return true
+		}
+		if !pt.In(b) {
+			// Бросок мимо дерева — отмена переноса, а не бросок на строку,
+			// над которой курсор был в последний раз.
+			return tv.cancelNodeDrag()
+		}
+		// Отпускание завершает перетаскивание узла (dragdrop.go). Оно же
+		// поглощает клик: узел, который тащили, выбирать заново незачем.
+		return tv.finishNodeDrag()
+	}
 
 	if !pt.In(b) {
 		return false
 	}
 
-	isPressed := pressed != 0
-
 	// ── Скроллбар ───────────────────────────────────────────────────────
 	if tv.needsScrollbar() {
 		sr := tv.scrollbarRect()
 
-		if isPressed && pt.In(sr) {
+		if pt.In(sr) {
 			tr := tv.thumbRect()
 			if pt.In(tr) {
 				// Начало перетаскивания ползунка
@@ -53,18 +74,6 @@ func (tv *TreeView) OnMouseButtonMod(x, y int, button, pressed int, shift, ctrl 
 			}
 			return true
 		}
-
-		if !isPressed && tv.thumbDragging {
-			tv.thumbDragging = false
-			tv.markRectDirty(tv.scrollbarRect()) // ползунок гаснет
-			return true
-		}
-	}
-
-	if !isPressed {
-		// Отпускание завершает перетаскивание узла (dragdrop.go). Оно же
-		// поглощает клик: узел, который тащили, выбирать заново незачем.
-		return tv.finishNodeDrag()
 	}
 
 	// ── Определяем строку под курсором ──────────────────────────────────

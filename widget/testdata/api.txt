@@ -629,6 +629,7 @@ func ShiftWidget
 func SkipSubtree
 func StepAnimations
 func StepAnimationsFor
+func StepAnimationsLive
 func StopAllAnimations
 func StopAnimationsFor
 func SubtreeRect

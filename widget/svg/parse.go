@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"image"
 	"image/color"
 	"io"
 	"io/fs"
@@ -250,6 +251,10 @@ func decodeTreeWith(data []byte, ents map[string]string) (xnode, error) {
 	stack := make([]*xnode, 0, 32)
 	rootDone := false
 	textDepth := 0 // сколько <text> открыто: только внутри них копим буквы
+	// Текст <style> приходит кусками (комментарий или CDATA рвут его на
+	// части): копим в буфере, а не сложением строк — иначе таблица из
+	// миллиона кусков склеивается за квадрат.
+	var styleBuf map[*xnode]*strings.Builder
 	for {
 		tok, err := dec.Token()
 		if err == io.EOF {
@@ -288,15 +293,28 @@ func decodeTreeWith(data []byte, ents map[string]string) (xnode, error) {
 				top := stack[len(stack)-1]
 				switch {
 				case top.XMLName.Local == "style":
-					top.Text += string(t)
+					sb := styleBuf[top]
+					if sb == nil {
+						if styleBuf == nil {
+							styleBuf = map[*xnode]*strings.Builder{}
+						}
+						sb = &strings.Builder{}
+						styleBuf[top] = sb
+					}
+					sb.Write(t)
 				case textDepth > 0:
 					top.Nodes = append(top.Nodes, xnode{XMLName: xml.Name{Local: "#text"}, Text: string(t)})
 				}
 			}
 		case xml.EndElement:
 			if len(stack) > 0 {
-				if stack[len(stack)-1].XMLName.Local == "text" {
+				top := stack[len(stack)-1]
+				if top.XMLName.Local == "text" {
 					textDepth--
+				}
+				if sb := styleBuf[top]; sb != nil {
+					top.Text = sb.String()
+					delete(styleBuf, top)
 				}
 				stack = stack[:len(stack)-1]
 				if len(stack) == 0 {
@@ -516,6 +534,9 @@ type builder struct {
 	noTransformFor *xnode
 	// text — растеризатор для <text>; nil — текст не рисуется.
 	text TextRasterizer
+	// nested — вложенное построение (тело clipPath, mask, pattern, габариты):
+	// его обход и точки идут в бюджет ссылок (см. maxRefVisits).
+	nested bool
 
 	shared *buildShared
 }
@@ -531,6 +552,13 @@ type buildShared struct {
 	clips     map[clipKey]*ClipPath
 	masks     map[maskKey]*Mask
 	pixels    int // сумма пикселей декодированных <image>
+	// images — уже разобранные <image> (nil — картинка негодная): узел, на
+	// который ссылаются тысячи <use>, декодируется один раз.
+	images    map[*xnode]*image.RGBA
+	points    int // точек контуров в фигурах документа (см. maxDocPoints)
+	refBuilds int // сколько clipPath/mask/pattern построено (см. maxRefBuilds)
+	refVisits int // узлов, обойденных вложенными построениями
+	refPoints int // точек контуров, созданных вложенными построениями
 	pats      map[patKey]*Pattern
 	hasText   bool // в документе есть <text>: нужен разбор свойств шрифта
 	hasStroke bool // есть stroke-linejoin/-linecap/-miterlimit/-dasharray/-dashoffset
@@ -571,7 +599,42 @@ func (b *builder) sub() *builder {
 		root:   b.root,
 		shared: b.shared,
 		text:   b.text,
+		nested: true,
 	}
+}
+
+// Бюджет вложенных построений. Тело clipPath, mask и pattern строится заново
+// для каждого нового сочетания «объект, преобразование, габариты», а внутри
+// тела могут быть свои ссылки: при двух ссылках на уровень и глубине
+// maxRefDepth это 2^32 построений из файла в пару килобайт. Обычный документ
+// до этих чисел не доходит; сверх бюджета ссылка не действует (как ссылка на
+// отсутствующий объект), а вложенный обход прекращается.
+const (
+	maxRefBuilds = 100000
+	maxRefVisits = 2000000
+	maxRefPoints = 8 << 20
+)
+
+// maxDocPoints — предел точек контуров во всех фигурах документа. Допуск
+// разбиения кривых задан в единицах пользователя, поэтому кривая с
+// координатами в миллиарды даёт миллионы точек из двух десятков байт файла;
+// сверх предела фигуры не добавляются.
+const maxDocPoints = 16 << 20
+
+// refBuild учитывает ещё одно построение clipPath/mask/pattern и сообщает,
+// укладывается ли оно в бюджет.
+func (s *buildShared) refBuild() bool {
+	s.refBuilds++
+	return s.refBuilds <= maxRefBuilds
+}
+
+// overBudget — бюджет точек или вложенного обхода исчерпан: дальше дерево не
+// обходится.
+func (b *builder) overBudget() bool {
+	if b.nested {
+		return b.shared.refVisits > maxRefVisits || b.shared.refPoints > maxRefPoints
+	}
+	return b.shared.points > maxDocPoints
 }
 
 // index собирает id-индекс и текст <style>.
@@ -673,6 +736,12 @@ func (b *builder) walk(n *xnode, parent inherited, depth int) {
 		if b.shared.useVisits > maxUseVisits {
 			return
 		}
+	}
+	if b.nested {
+		b.shared.refVisits++
+	}
+	if b.overBudget() {
+		return
 	}
 	tag := strings.ToLower(n.XMLName.Local)
 	if nonRenderingTags[tag] {
@@ -1013,13 +1082,24 @@ const maxUsePoints = 4 << 20
 
 // overUseBudget учитывает точки фигуры, созданной внутри <use>, и сообщает,
 // не исчерпан ли бюджет.
+//
+// Заодно ведёт общий счёт точек документа (maxDocPoints) и точек вложенных
+// построений (maxRefPoints): фигура, на которой счёт перешёл предел, ещё
+// добавляется, следующие — нет (см. overBudget в walk).
 func (b *builder) overUseBudget(contours []Contour) bool {
+	n := 0
+	for _, c := range contours {
+		n += len(c.Points)
+	}
+	if b.nested {
+		b.shared.refPoints += n
+	} else {
+		b.shared.points += n
+	}
 	if b.shared.useDepth == 0 {
 		return false
 	}
-	for _, c := range contours {
-		b.shared.usePoints += len(c.Points)
-	}
+	b.shared.usePoints += n
 	return b.shared.usePoints > maxUsePoints
 }
 

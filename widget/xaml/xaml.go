@@ -134,15 +134,20 @@ func loadUIFromXAML(data []byte, baseDir string, dataContext interface{}) (base.
 	scope.locOwner = owner
 	scope.root = w
 	scope.activate()
-	resolveWindowInputCommands(w, dataContext)
+	resolveWindowInputCommands(w, dataContext, false)
 	scope.track()
 	return w, registry, scope, nil
 }
 
 // resolveWindowInputCommands связывает CommandPath из Window/Canvas.InputBindings
 // с объектами-командами из DataContext.
-func resolveWindowInputCommands(root base.Widget, ctx interface{}) {
-	if ctx == nil {
+//
+// reset — источник сменили (SetDataContext): привязка, чьей команды у нового
+// источника нет, остаётся без команды, как и кнопка. Иначе Ctrl+S исполнял бы
+// команду прежней модели. При первой загрузке (reset=false) ненайденное не
+// трогается: команду могли задать кодом.
+func resolveWindowInputCommands(root base.Widget, ctx interface{}, reset bool) {
+	if ctx == nil && !reset {
 		return
 	}
 	// Window (widget/chrome) и Canvas: привязки клавиш корня.
@@ -156,10 +161,14 @@ func resolveWindowInputCommands(root base.Widget, ctx interface{}) {
 		if p == "" {
 			continue
 		}
-		if v, ok := dgridGetProperty(ctx, p); ok {
-			if cmd, ok := v.(base.ICommand); ok {
-				bindings[i].Command = cmd
+		var found base.ICommand
+		if ctx != nil {
+			if v, ok := dgridGetProperty(ctx, p); ok {
+				found, _ = v.(base.ICommand)
 			}
+		}
+		if found != nil || reset {
+			bindings[i].Command = found
 		}
 	}
 }

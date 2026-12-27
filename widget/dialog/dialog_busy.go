@@ -54,6 +54,11 @@ func (mb *MessageBox) ShowBusy(title, subtitle, hint string, onCancel func()) *B
 	// SetShowCloseButton, а не прямая запись в поле — синхронизирует
 	// видимость кнопки ✕ сразу, не дожидаясь первого Draw диалога.
 	dlg.SetShowCloseButton(onCancel != nil)
+	if onCancel == nil {
+		// Непрерываемая операция: Escape диалог не закрывает (кнопки ✕ нет,
+		// но Escape шёл мимо неё и снимал блокировку окна при идущей работе).
+		dlg.OnClosing = func() bool { return false }
+	}
 	dlg.CornerRadius = busyCorner // мягче обычного диалога — так в дизайне
 
 	// Полосы заголовка нет: ✕ висит в пустом верхнем поле, как в дизайне.

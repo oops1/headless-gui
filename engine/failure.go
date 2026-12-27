@@ -72,6 +72,9 @@ type failureState struct {
 	// traceRelease — учёт рисующихся, включённый после первой паники в Draw,
 	// чтобы следующая назвала виновника. nil — не включён.
 	traceRelease func()
+	// pending — уведомления о паниках кадра, отложенные до снятия frameMu
+	// (guardFrame, flushPanics).
+	pending []func()
 	// said — о каких парах «место + виджет» уже написано в журнал: виджет,
 	// падающий каждый кадр, не должен писать каждый кадр.
 	said map[panicKey]struct{}
@@ -156,8 +159,46 @@ func (e *Engine) guardCall(where string, fn func()) {
 	fn()
 }
 
+// guardFrame — guard для границы кадра: она стоит под frameMu, а уведомление
+// (обработчик SetOnPanic или запись в журнал) — код потребителя, которому под
+// замком кадра не место. Оно откладывается и уходит из flushPanics.
+func (e *Engine) guardFrame(where string) func() {
+	if e.FailurePolicy() == FailurePropagate {
+		return func() {}
+	}
+	return func() {
+		if r := recover(); r != nil {
+			if notify := e.catch(where, r); notify != nil {
+				e.failure.mu.Lock()
+				e.failure.pending = append(e.failure.pending, notify)
+				e.failure.mu.Unlock()
+			}
+		}
+	}
+}
+
+// flushPanics рассылает уведомления, отложенные guardFrame. Зовётся после
+// снятия frameMu.
+func (e *Engine) flushPanics() {
+	e.failure.mu.Lock()
+	pending := e.failure.pending
+	e.failure.pending = nil
+	e.failure.mu.Unlock()
+	for _, notify := range pending {
+		notify()
+	}
+}
+
 // caught — паника поймана: счётчик, виновник, уведомление.
 func (e *Engine) caught(where string, r any) {
+	if notify := e.catch(where, r); notify != nil {
+		notify()
+	}
+}
+
+// catch учитывает пойманную панику и возвращает уведомление о ней (nil —
+// сообщать нечего: об этом месте уже писали).
+func (e *Engine) catch(where string, r any) func() {
 	e.stats.panics.Add(1)
 	info := PanicInfo{Where: where, Value: r, Stack: debug.Stack()}
 	if dp, ok := r.(*directPanic); ok {
@@ -188,13 +229,16 @@ func (e *Engine) caught(where string, r any) {
 	}
 	e.failure.mu.Unlock()
 	if fn != nil {
-		fn(info)
-		return
+		return func() { fn(info) }
 	}
 	if first {
-		log.Printf("engine: паника в %s%s: %v (политика %s; далее для этого места — только счётчик Stats.Panics)\n%s",
-			where, describeWidget(info), r, e.FailurePolicy(), info.Stack)
+		policy := e.FailurePolicy()
+		return func() {
+			log.Printf("engine: паника в %s%s: %v (политика %s; далее для этого места — только счётчик Stats.Panics)\n%s",
+				where, describeWidget(info), r, policy, info.Stack)
+		}
 	}
+	return nil
 }
 
 // identifyDrawPanic — кто упал в Draw. При включённом учёте рисующихся

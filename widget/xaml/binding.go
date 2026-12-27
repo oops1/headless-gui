@@ -75,8 +75,8 @@ type BindingMode int
 
 const (
 	BindOneWay  BindingMode = iota // модель → UI (по умолчанию)
-	BindTwoWay                      // модель ↔ UI
-	BindOneTime                     // однократно на момент загрузки
+	BindTwoWay                     // модель ↔ UI
+	BindOneTime                    // однократно на момент загрузки
 )
 
 // bindingSpec — разобранное выражение {Binding ...}.
@@ -234,6 +234,80 @@ type BindingScope struct {
 	// root — корень дерева: при смене языка он переразмечается, потому что
 	// подписи сменили длину (GG-74), и по нему дерево освобождает ReleaseXAML.
 	root base.Widget
+
+	// subOwners — владельцы свёрнутых строк тех частей дерева, которые
+	// пересобираются при жизни scope: детей ItemsControl (одна запись на
+	// панель) и строк VirtualizingItemsControl (запись на строку). Строки
+	// пересобранной части снимаются сразу, а не копятся за владельцем дерева
+	// до Dispose.
+	subOwners map[subOwnerKey]*locOwner
+	// itemsPending — панели ItemsControl, чья пересборка уже ждёт очереди в
+	// потоке интерфейса: пачка изменений коллекции даёт одну пересборку.
+	itemsPending map[base.Widget]*pendingRebuild
+	// wireGen растёт при Dispose и смене DataContext: пересборка,
+	// поставленная в очередь до этого, уже не нужна.
+	wireGen uint64
+}
+
+// subOwnerKey — пересобираемая часть дерева: панель ItemsControl (row = -1)
+// или строка row виртуализованного списка.
+type subOwnerKey struct {
+	w   base.Widget
+	row int
+}
+
+// adoptSubOwner записывает o владельцем строк части key вместо прежнего, а
+// строки прежнего снимает: его виджеты уже выброшены. Владелец без строк не
+// хранится. После Dispose строки новой части не нужны никому — снимаются и
+// они (раньше такие строки уходили в общий список навсегда).
+func (s *BindingScope) adoptSubOwner(key subOwnerKey, o *locOwner) {
+	has := ownedLocItemCount(o) > 0
+	s.mu.Lock()
+	alive := s.locOwner != nil
+	old := s.subOwners[key]
+	if alive && has {
+		if s.subOwners == nil {
+			s.subOwners = map[subOwnerKey]*locOwner{}
+		}
+		s.subOwners[key] = o
+	} else {
+		delete(s.subOwners, key)
+	}
+	s.mu.Unlock()
+	removeOwnedLocItems(old)
+	if !alive {
+		removeOwnedLocItems(o)
+	}
+}
+
+// dropSubOwners снимает строки всех частей виджета w (строк списка w).
+func (s *BindingScope) dropSubOwners(w base.Widget) {
+	s.mu.Lock()
+	var drop map[*locOwner]bool
+	for k, o := range s.subOwners {
+		if k.w == w {
+			if drop == nil {
+				drop = map[*locOwner]bool{}
+			}
+			drop[o] = true
+			delete(s.subOwners, k)
+		}
+	}
+	s.mu.Unlock()
+	removeLocItemsOf(drop)
+}
+
+// takeSubOwnersLocked забирает всех владельцев пересобираемых частей (для Dispose).
+func (s *BindingScope) takeSubOwnersLocked() map[*locOwner]bool {
+	if len(s.subOwners) == 0 {
+		return nil
+	}
+	out := make(map[*locOwner]bool, len(s.subOwners))
+	for _, o := range s.subOwners {
+		out[o] = true
+	}
+	s.subOwners = nil
+	return out
 }
 
 // xamlScopes — scope деревьев, загруженных без возврата scope
@@ -422,7 +496,7 @@ func (s *BindingScope) activate() {
 	s.wireElementSources()
 	s.wireTriggerSources()
 	s.wireItems()
-	s.wireVirtuals()
+	s.wireVirtuals(false)
 	s.wireLocs()
 	s.wireCommands()
 	s.subscribe()
@@ -445,7 +519,8 @@ func (s *BindingScope) wireLocs() {
 func (s *BindingScope) ensureLangListener() {
 	s.mu.Lock()
 	need := s.langListenerID < 0 &&
-		(len(s.locs) > 0 || (s.locOwner != nil && ownedLocItemCount(s.locOwner) > 0))
+		(len(s.locs) > 0 || len(s.subOwners) > 0 ||
+			(s.locOwner != nil && ownedLocItemCount(s.locOwner) > 0))
 	s.mu.Unlock()
 	if !need {
 		return
@@ -469,12 +544,17 @@ func (s *BindingScope) ensureLangListener() {
 func (s *BindingScope) onLanguage() {
 	s.mu.Lock()
 	owner, root := s.locOwner, s.root
+	owners := make(map[*locOwner]bool, len(s.subOwners)+1)
+	for _, o := range s.subOwners {
+		owners[o] = true
+	}
 	s.mu.Unlock()
 	if len(s.locs) > 0 {
 		s.applyLocs()
 	}
 	if owner != nil {
-		applyOwnedLocItems(owner)
+		owners[owner] = true
+		applyLocItemsOfSet(owners)
 	}
 	if root != nil {
 		if b := root.Bounds(); !b.Empty() {
@@ -499,6 +579,8 @@ func (s *BindingScope) Dispose() {
 	viewSubs := s.viewSubs
 	owner := s.locOwner
 	root := s.root
+	subOwners := s.takeSubOwnersLocked()
+	s.wireGen++
 	s.langListenerID = -1
 	s.subCtx = nil
 	s.subHandle = -1
@@ -515,6 +597,7 @@ func (s *BindingScope) Dispose() {
 	// Свёрнутые строки дерева жили в общем списке и снимались только все разом
 	// (ClearLocalizedItems) — теперь у них есть владелец (GG-75).
 	removeOwnedLocItems(owner)
+	removeLocItemsOf(subOwners)
 	if root != nil {
 		xamlScopesMu.Lock()
 		if xamlScopes[root] == s {
@@ -567,10 +650,15 @@ func (s *BindingScope) applyLocs() {
 
 // wireVirtuals настраивает фабрику строк VirtualizingItemsControl (по шаблону
 // DataTemplate) и заполняет элементы из источника, подписываясь на изменения.
-func (s *BindingScope) wireVirtuals() {
+// clear — список, чьей коллекции в источнике нет (источника нет вовсе или у
+// него нет такого свойства), остаётся пустым: при смене DataContext строки
+// прежней модели показывать нечему. При загрузке (clear=false) такой список
+// не трогается — элементы ему могли задать кодом.
+func (s *BindingScope) wireVirtuals(clear bool) {
 	for _, vt := range s.virtuals {
 		vt := vt
-		vt.vic.SetItemBuilder(func(item interface{}, _ int) base.Widget {
+		s.dropSubOwners(vt.vic) // повторная привязка: строки соберутся заново
+		vt.vic.SetItemBuilder(func(item interface{}, index int) base.Widget {
 			c := cloneXElement(&vt.template)
 			re := &xamlEnv{
 				scalars:        vt.env.scalars,
@@ -581,50 +669,96 @@ func (s *BindingScope) wireVirtuals() {
 			re.process(&c, item)
 			var w base.Widget
 			var err error
-			withLocOwner(s.ownerOfLocs(), func() {
+			// Строка строится заново всякий раз, когда возвращается в окно
+			// прокрутки: её свёрнутые строки пишем за владельцем строки, и
+			// новая сборка снимает строки прежней. За владельцем дерева они
+			// копились бы на каждой прокрутке.
+			owner := &locOwner{}
+			withLocOwner(owner, func() {
 				w, err = buildXAMLWidget(c, vt.reg, image.Point{}, vt.baseDir)
 			})
+			s.adoptSubOwner(subOwnerKey{w: vt.vic, row: index}, owner)
 			if err != nil {
 				return nil
 			}
 			s.ensureLangListener()
 			return w
 		})
-		if s.ctx == nil {
-			continue
-		}
-		val, ok := dgridPkg.GetPropertyValue(s.ctx, vt.sourcePath)
-		if !ok {
-			continue
-		}
 		vic := vt.vic
-		vic.SetItems(base.CollectionItems(val))
+		var val interface{}
+		ok := false
+		if ctx := s.DataContext(); ctx != nil {
+			val, ok = dgridPkg.GetPropertyValue(ctx, vt.sourcePath)
+		}
+		if !ok {
+			if clear {
+				vic.SetItems(nil)
+			}
+			continue
+		}
+		vic.SetItems(collectionItems(val))
 		switch src := val.(type) {
 		case *base.CollectionView:
-			id := src.AddViewChangedHandle(func() { vic.SetItems(base.CollectionItems(val)) })
+			if src == nil {
+				break // свойство есть, коллекции ещё нет — подписываться не на что
+			}
+			id := src.AddViewChangedHandle(func() {
+				s.dropSubOwners(vic) // строки будут собраны заново
+				vic.SetItems(collectionItems(val))
+			})
 			s.addViewSub(src, id)
 		case *dgridPkg.ObservableCollection:
+			if src == nil {
+				break
+			}
 			// Дескриптор сохраняем: без него Dispose не отпустит коллекцию.
 			id := src.AddCollectionChanged(func(dgridPkg.CollectionChangedEvent) {
-				vic.SetItems(base.CollectionItems(val))
+				s.dropSubOwners(vic)
+				vic.SetItems(collectionItems(val))
 			})
 			s.addCollSub(src, id)
 		}
 	}
 }
 
+// collectionItems — элементы источника ItemsSource. Свойство модели, в
+// котором коллекции ещё нет (nil-указатель в интерфейсе), — пустой список:
+// base.CollectionItems на таком падает.
+func collectionItems(val interface{}) []interface{} {
+	switch src := val.(type) {
+	case *base.CollectionView:
+		if src == nil {
+			return nil
+		}
+	case *dgridPkg.ObservableCollection:
+		if src == nil {
+			return nil
+		}
+	}
+	return base.CollectionItems(val)
+}
+
 // wireCommands присваивает Button.Command объект-команду из DataContext.
 func (s *BindingScope) wireCommands() {
-	if s.ctx == nil {
+	s.bindCommands(s.DataContext(), false)
+}
+
+// bindCommands ставит целям команды из ctx. clear — цель, чьей команды в ctx
+// нет, остаётся без команды: при смене DataContext кнопка не должна и дальше
+// исполнять команду прежней модели. При загрузке (clear=false) такая цель
+// не трогается — команду ей могли задать кодом.
+func (s *BindingScope) bindCommands(ctx interface{}, clear bool) {
+	if ctx == nil && !clear {
 		return
 	}
 	for _, ct := range s.cmdTgts {
-		v, ok := dgridPkg.GetPropertyValue(s.ctx, ct.path)
-		if !ok {
-			continue
+		var cmd base.ICommand
+		if ctx != nil {
+			if v, ok := dgridPkg.GetPropertyValue(ctx, ct.path); ok {
+				cmd, _ = v.(base.ICommand)
+			}
 		}
-		cmd, ok := v.(base.ICommand)
-		if !ok {
+		if cmd == nil && !clear {
 			continue
 		}
 		if ct.btn != nil {
@@ -638,45 +772,120 @@ func (s *BindingScope) wireCommands() {
 // wireItems подписывается на изменения ObservableCollection для живого
 // перестроения ItemsControl.
 func (s *BindingScope) wireItems() {
-	if s.ctx == nil {
+	ctx := s.DataContext()
+	if ctx == nil {
 		return
 	}
 	for _, it := range s.items {
-		val, ok := dgridPkg.GetPropertyValue(s.ctx, it.sourcePath)
+		val, ok := dgridPkg.GetPropertyValue(ctx, it.sourcePath)
 		if !ok {
 			continue
 		}
 		t := it
 		switch src := val.(type) {
 		case *base.CollectionView:
+			if src == nil {
+				break // свойство есть, коллекции ещё нет — подписываться не на что
+			}
 			// Перестроение при изменении представления (filter/sort/group/source).
-			id := src.AddViewChangedHandle(func() { s.rebuildItems(t) })
+			id := src.AddViewChangedHandle(func() { s.scheduleRebuild(t) })
 			s.addViewSub(src, id)
 		case *dgridPkg.ObservableCollection:
+			if src == nil {
+				break
+			}
 			// Дескриптор сохраняем: без него Dispose не отпустит коллекцию.
 			id := src.AddCollectionChanged(func(ev dgridPkg.CollectionChangedEvent) {
-				s.rebuildItems(t)
+				s.scheduleRebuild(t)
 			})
 			s.addCollSub(src, id)
 		}
 	}
 }
 
+// pendingRebuild — пересборка ItemsControl, ждущая очереди: чей это движок и
+// к какому поколению подписок (wireGen) она относится.
+type pendingRebuild struct {
+	owner interface{}
+	gen   uint64
+}
+
+// scheduleRebuild пересобирает ItemsControl после изменения коллекции.
+//
+// Обработчик коллекции зовётся на горутине того, кто её меняет, а пересборка
+// выбрасывает и создаёт виджеты: на чужой горутине это гонка с отрисовкой и
+// вводом. Поэтому пересборка уходит в поток интерфейса движка дерева
+// (base.PostFor), и пока она ждёт очереди, новые изменения её не дублируют:
+// сотня Add подряд даёт одну пересборку, а не сто. У дерева вне движка
+// (тесты, разметка, ещё не показанная в окне) очереди нет — пересборка идёт
+// сразу, как раньше.
+func (s *BindingScope) scheduleRebuild(it itemsTarget) {
+	owner := base.OwnerOf(it.panel)
+	_, queued := owner.(base.OwnerPoster)
+	s.mu.Lock()
+	gen := s.wireGen
+	// Ждущая пересборка покрывает это изменение, только если она стоит в
+	// очереди ТОГО ЖЕ движка и относится к тому же источнику данных. Движок
+	// вынесенного диалога останавливается, не разобрав очередь, и дерево
+	// возвращается в главный: липкий признак «уже ждёт» оставил бы список
+	// без обновлений навсегда.
+	if p := s.itemsPending[it.panel]; p != nil && queued && p.owner == owner && p.gen == gen {
+		s.mu.Unlock()
+		return
+	}
+	mine := &pendingRebuild{owner: owner, gen: gen}
+	if s.itemsPending == nil {
+		s.itemsPending = map[base.Widget]*pendingRebuild{}
+	}
+	s.itemsPending[it.panel] = mine
+	s.mu.Unlock()
+
+	run := func() {
+		s.mu.Lock()
+		if s.itemsPending[it.panel] == mine {
+			delete(s.itemsPending, it.panel)
+		}
+		stale := gen != s.wireGen
+		s.mu.Unlock()
+		if !stale {
+			s.rebuildItems(it)
+		}
+	}
+	if !base.PostFor(it.panel, run) {
+		run()
+	}
+}
+
 // rebuildItems пересобирает дочерние виджеты ItemsControl по текущей коллекции.
-// Вызывается из обработчика CollectionChanged (на горутине источника).
+// Вызывается в потоке интерфейса (см. scheduleRebuild) или, у дерева вне
+// движка, на горутине источника.
 func (s *BindingScope) rebuildItems(it itemsTarget) {
-	ctx := s.DataContext()
-	if ctx == nil {
-		return
+	// Источника нет или у него нет такой коллекции — items пуст, и панель
+	// остаётся без детей: строки прежней модели показывать нечему (раньше
+	// пересборка здесь молча выходила, и они оставались на экране).
+	var items []interface{}
+	if ctx := s.DataContext(); ctx != nil {
+		if val, ok := dgridPkg.GetPropertyValue(ctx, it.sourcePath); ok {
+			items = collectionItems(val)
+		}
 	}
-	val, ok := dgridPkg.GetPropertyValue(ctx, it.sourcePath)
-	if !ok {
-		return
-	}
-	items := base.CollectionItems(val)
 	if cc, ok := it.panel.(interface{ ClearChildren() }); ok {
 		cc.ClearChildren()
 	}
+	// StackPanel раскладывает всех детей на каждый AddChild — пересборка из n
+	// строк стоила n² (а n поштучных Add в коллекцию — n³). Детей добавляем
+	// без раскладки, она одна в конце.
+	add := it.panel.AddChild
+	if sp, ok := it.panel.(*base.StackPanel); ok {
+		add = sp.Base.AddChild
+	}
+	// Свёрнутые строки новых детей — за своим владельцем: строки прежних
+	// детей снимаются, а не копятся на каждой пересборке.
+	owner := &locOwner{}
+	defer func() {
+		s.adoptSubOwner(subOwnerKey{w: it.panel, row: -1}, owner)
+		s.ensureLangListener()
+	}()
 	for _, item := range items {
 		c := cloneXElement(&it.template)
 		re := &xamlEnv{
@@ -688,14 +897,13 @@ func (s *BindingScope) rebuildItems(it itemsTarget) {
 		re.process(&c, item)
 		var w base.Widget
 		var err error
-		withLocOwner(s.ownerOfLocs(), func() {
+		withLocOwner(owner, func() {
 			w, err = buildXAMLWidget(c, it.reg, image.Point{}, it.baseDir)
 		})
 		if err == nil && w != nil {
-			it.panel.AddChild(w)
+			add(w)
 		}
 	}
-	s.ensureLangListener()
 	it.panel.SetBounds(it.panel.Bounds()) // перелейаут
 	base.NotifyUIChanged()
 }
@@ -726,16 +934,57 @@ func (s *BindingScope) DataContext() interface{} {
 }
 
 // SetDataContext меняет источник данных, переподписывается и обновляет UI.
+//
+// Переподписка — не только на свойства модели: коллекции ItemsControl и
+// виртуализованных списков и команды кнопок тоже берутся у нового источника.
+// Раньше они оставались от прежнего: список слушал старую коллекцию (и держал
+// её подписку до Dispose), новая его не обновляла, а кнопка исполняла команду
+// старой модели. Список, чьей коллекции у нового источника нет (ctx == nil или
+// модель без такого свойства), пустеет.
 func (s *BindingScope) SetDataContext(ctx interface{}) {
 	s.mu.Lock()
 	s.ctx = ctx
+	collSubs, viewSubs := s.collSubs, s.viewSubs
+	s.collSubs, s.viewSubs = nil, nil
+	s.wireGen++ // пересборки, ждущие очереди, относятся к прежнему источнику
+	s.itemsPending = nil
+	root := s.root
 	s.mu.Unlock()
+	for _, cs := range collSubs {
+		cs.oc.RemoveCollectionChanged(cs.id)
+	}
+	for _, vs := range viewSubs {
+		vs.cv.RemoveViewChanged(vs.id)
+	}
+
 	s.subscribe()
+	s.wireItems()
+	s.wireVirtuals(true)
+	s.bindCommands(ctx, true)
+	if root != nil {
+		resolveWindowInputCommands(root, ctx, true)
+	}
+	for _, it := range s.items {
+		s.rebuildItems(it)
+	}
 	s.Refresh()
 }
 
 // Refresh перечитывает значения из DataContext и применяет к виджетам (OneWay/TwoWay).
 func (s *BindingScope) Refresh() {
+	s.refresh("")
+}
+
+// refresh — Refresh после уведомления модели об изменении свойства changed
+// ("" — неизвестно какого: обновляется всё).
+//
+// Текст поля ввода, в котором сейчас набирают (поле в фокусе), трогаем, только
+// если изменилось его свойство: запись текста уводит каретку в конец и снимает
+// выделение, и уведомление о постороннем свойстве (часы в строке состояния)
+// сбивало бы ввод. Всё остальное — подписи, триггеры и поля без фокуса —
+// обновляется на любое уведомление, как раньше: значение может вычисляться из
+// свойства, о котором модель уведомляет под другим именем.
+func (s *BindingScope) refresh(changed string) {
 	if s == nil {
 		return
 	}
@@ -765,6 +1014,9 @@ func (s *BindingScope) Refresh() {
 		for _, t := range targets {
 			if t.spec.mode == BindOneTime {
 				continue // OneTime применяется только при загрузке (через атрибуты)
+			}
+			if changed != "" && isEditorText(t) && editorFocused(t.w) && !pathDependsOn(t.spec.path, changed) {
+				continue
 			}
 			v, ok := dgridPkg.GetPropertyValue(ctx, t.spec.path)
 			if !ok {
@@ -814,6 +1066,37 @@ func (s *BindingScope) Refresh() {
 	base.NotifyUIChanged() // данные → UI: сообщаем движку (on-demand рендер)
 }
 
+// isEditorText — цель привязки: текст поля ввода.
+func isEditorText(t bindingTarget) bool {
+	switch strings.ToLower(t.prop) {
+	case "text", "content":
+		_, ok := t.w.(base.TextEditor)
+		return ok
+	}
+	return false
+}
+
+// editorFocused — набирают ли сейчас в поле. Поле, не умеющее об этом сказать,
+// считается не в фокусе: его текст обновляется как раньше.
+func editorFocused(w base.Widget) bool {
+	f, ok := w.(interface{ IsFocused() bool })
+	return ok && f.IsFocused()
+}
+
+// pathDependsOn — зависит ли путь привязки от свойства prop модели: сравнение
+// по первому звену пути ("User.Name" зависит от "User"). Пустой путь (сама
+// модель) зависит от всего.
+func pathDependsOn(path, prop string) bool {
+	head := func(p string) string {
+		if i := strings.IndexAny(p, ".["); i >= 0 {
+			p = p[:i]
+		}
+		return strings.TrimSpace(p)
+	}
+	h := head(path)
+	return h == "" || strings.EqualFold(h, head(prop))
+}
+
 // valueEquals сравнивает значение модели со строкой триггера (без учёта регистра).
 func valueEquals(cv interface{}, s string) bool {
 	return strings.EqualFold(strings.TrimSpace(fmt.Sprintf("%v", cv)), strings.TrimSpace(s))
@@ -843,15 +1126,15 @@ func (s *BindingScope) subscribe() {
 		if a, ok := ctx.(interface {
 			AddPropertyChangedHandle(dgridPkg.PropertyChangedHandler) int
 		}); ok {
-			newHandle = a.AddPropertyChangedHandle(func(_ interface{}, _ string) {
-				s.Refresh()
+			newHandle = a.AddPropertyChangedHandle(func(_ interface{}, prop string) {
+				s.refresh(prop)
 			})
 		} else if n, ok := ctx.(interface {
 			AddPropertyChanged(dgridPkg.PropertyChangedHandler)
 		}); ok {
 			// Дескриптора нет — сохраняем сам обработчик, чтобы Dispose и
 			// смена DataContext могли снять подписку (аудит SEC-11).
-			newLegacy = func(_ interface{}, _ string) { s.Refresh() }
+			newLegacy = func(_ interface{}, prop string) { s.refresh(prop) }
 			n.AddPropertyChanged(newLegacy)
 		}
 	}
@@ -1199,7 +1482,12 @@ func setWidgetText(w base.Widget, s string) {
 	case *base.MenuButton:
 		t.SetText(s)
 	case base.TextEditor:
-		t.SetText(s)
+		// Тот же текст не записываем: SetText поля уводит каретку в конец,
+		// снимает выделение и прокрутку. Иначе TwoWay-поле теряло бы каретку
+		// на каждой букве: запись в модель → уведомление → Refresh → SetText.
+		if t.GetText() != s {
+			t.SetText(s)
+		}
 	case *base.CheckBox:
 		t.SetText(s)
 	case *base.RadioButton:

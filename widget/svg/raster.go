@@ -99,6 +99,7 @@ func (d *Document) rasterize(w, h int, current color.RGBA, tint bool, o Options)
 	c := &rctx{
 		w: w, h: h, s: s, tx: tx, ty: ty,
 		current: current, tint: tint, opts: o, div: 1,
+		bud: newRasterBudget(len(d.Shapes)),
 		mapPt: func(p Point) (float32, float32) {
 			return float32(p.X*s + tx), float32(p.Y*s + ty)
 		},
@@ -133,6 +134,76 @@ type rctx struct {
 	// растеризацию, даже если на него ссылаются десятки фигур.
 	clips map[*ClipPath]*image.Alpha
 	masks map[*Mask]*image.Alpha
+
+	// bud — бюджет тяжёлых построений, общий с вложенными rctx (содержимое
+	// масок, плитки узоров); nil — без предела.
+	bud *rasterBudget
+	// none — пустое покрытие для вырезок и масок сверх бюджета.
+	none *image.Alpha
+}
+
+// rasterBudget — бюджет одной растеризации на построения покрытий clipPath,
+// mask и плиток узоров.
+//
+// Память растеризации (clips, masks) держит не больше maxMemoAlphas покрытий,
+// а остальные считает заново при каждой ссылке. Пока ссылки идут от фигур,
+// это линейно. Но вырезки ссылаются и друг на друга: цепочка из тридцати
+// clipPath, где у каждого две фигуры вырезаны следующим, без памяти
+// раскрывается в 2^30 построений — и столько же плиток у узоров, ссылающихся
+// каждый на все следующие. Бюджет линеен по числу фигур документа: обычному
+// документу его хватает с большим запасом, а взрыв обрывается — вырезка или
+// маска сверх бюджета прячет фигуру, узор не рисуется.
+type rasterBudget struct {
+	left int
+	// imgPix — сколько ещё пикселей <image> можно усреднить при уменьшении
+	// (см. newImgPainter); scaled — последние уменьшенные копии.
+	imgPix int
+	scaled map[scaledKey]*image.RGBA
+}
+
+type scaledKey struct {
+	src *image.RGBA
+	k   int
+}
+
+const (
+	// rasterBuildsBase и rasterBuildsPerShape — бюджет построений: запас на
+	// документ плюс доля на каждую фигуру верхнего уровня.
+	//
+	// Доля на фигуру — не «сколько вырезок у фигуры», а запас на пересчёт:
+	// когда память покрытий полна, фигура в двадцати вложенных группах с
+	// clip-path строит все двадцать заново. Вложенность ссылок ограничена
+	// maxRefDepth, поэтому доля взята вдвое больше него.
+	rasterBuildsBase     = 4096
+	rasterBuildsPerShape = 2 * maxRefDepth
+	// maxScaledImages — сколько уменьшенных копий <image> держим за
+	// растеризацию; maxScaledPixels — сколько пикселей исходников усредняем.
+	maxScaledImages = 8
+	maxScaledPixels = 8 * maxImagePixels
+)
+
+func newRasterBudget(shapes int) *rasterBudget {
+	return &rasterBudget{left: rasterBuildsBase + rasterBuildsPerShape*shapes, imgPix: maxScaledPixels}
+}
+
+// spend берёт из бюджета одно построение; false — бюджет исчерпан.
+func (c *rctx) spend() bool {
+	if c.bud == nil {
+		return true
+	}
+	if c.bud.left <= 0 {
+		return false
+	}
+	c.bud.left--
+	return true
+}
+
+// noAlpha — пустое покрытие размера растеризации (общее, только для чтения).
+func (c *rctx) noAlpha() *image.Alpha {
+	if c.none == nil {
+		c.none = image.NewAlpha(image.Rect(0, 0, c.w, c.h))
+	}
+	return c.none
 }
 
 // drawShapes рисует фигуры по порядку поверх dst. Фигуры групп с эффектами
@@ -271,7 +342,7 @@ func (sh *Shape) hasEffects() bool {
 
 // drawImage рисует фигуру-картинку (<image>).
 func (c *rctx) drawImage(dst *image.RGBA, sh *Shape) {
-	p := newImgPainter(sh.Image, c.dev2vb, c.current, c.tint, sh.ColorMatrix)
+	p := newImgPainter(sh.Image, c.dev2vb, c.current, c.tint, sh.ColorMatrix, c.bud)
 	if p == nil {
 		return
 	}
@@ -305,6 +376,9 @@ func (c *rctx) clipAlpha(cp *ClipPath) *image.Alpha {
 	}
 	if c.clips == nil {
 		c.clips = map[*ClipPath]*image.Alpha{}
+	}
+	if !c.spend() {
+		return c.noAlpha()
 	}
 	acc := image.NewAlpha(image.Rect(0, 0, c.w, c.h))
 	for i := range cp.Parts {
@@ -361,6 +435,9 @@ func (c *rctx) maskAlpha(m *Mask) *image.Alpha {
 	if c.masks == nil {
 		c.masks = map[*Mask]*image.Alpha{}
 	}
+	if !c.spend() {
+		return c.noAlpha()
+	}
 	tmp := image.NewRGBA(image.Rect(0, 0, c.w, c.h))
 	sub := &rctx{
 		w: c.w, h: c.h, s: c.s, tx: c.tx, ty: c.ty,
@@ -368,6 +445,7 @@ func (c *rctx) maskAlpha(m *Mask) *image.Alpha {
 		opts:    c.opts, div: 1,
 		mapPt: c.mapPt, dev2vb: c.dev2vb,
 		clips: c.clips, masks: c.masks,
+		bud: c.bud, none: c.none,
 	}
 	sub.drawShapes(tmp, m.Shapes)
 	c.clips, c.masks = sub.clips, sub.masks
@@ -396,13 +474,71 @@ func (c *rctx) maskAlpha(m *Mask) *image.Alpha {
 	return out
 }
 
-// rasterNonzero растеризует контуры правилом ненулевого числа оборотов.
-func rasterNonzero(w, h int, contours []Contour, mapPt func(Point) (float32, float32)) *image.Alpha {
-	z := vector.NewRasterizer(w, h)
-	for _, c := range contours {
-		if len(c.Points) < 2 {
+// maxRasterCoord — предел координаты точки на холсте растеризатора. Дальше
+// vector.Rasterizer теряет точность, а на бесконечности и нечисле падает с
+// делением на ноль.
+const maxRasterCoord = 1 << 24
+
+// fillClipPad — поля вокруг холста (пиксели), по которым отсекаются контуры
+// заливок: контур, вышедший за холст дальше полей, обрезается по прямоугольнику
+// «холст плюс поля».
+//
+// Дальние точки растеризатору давать нельзя по двум причинам. Первая — предел:
+// на небольших холстах vector.Rasterizer считает в фиксированной точке (9 бит
+// дроби в int32), и координата в десятки миллионов её переполняет — заливка
+// пропадала целиком. Вторая — точность: ребро он проходит построчно от верхнего
+// конца, накапливая x, и строки выше холста тоже (вхолостую). В фиксированной
+// точке каждая строка теряет до 1/512 px, так что ребро, начатое в тысяче строк
+// над холстом, приходит в кадр со сдвигом в несколько пикселей, а в сотне тысяч
+// — в сотни. С полями в 64 строки сдвиг не больше 1/8 px.
+const fillClipPad = 64
+
+// fillPt — точка контура заливки в пикселях холста.
+type fillPt struct{ x, y float64 }
+
+// fillFeeder подаёт растеризатору замкнутые контуры заливки; буферы отсечения
+// переиспользуются между контурами.
+type fillFeeder struct {
+	a, b []fillPt
+}
+
+// feed отдаёт контур c растеризатору z холста w×h; false — контур не подан
+// (пуст, негоден или целиком за холстом).
+//
+// Контур с точкой дальше fillClipPad от холста отсекается по прямоугольнику
+// «холст плюс поля» (Сазерленд — Ходжман, по проходу на сторону). Огромный, но
+// законный контур («бесконечная» подложка, инвертирующий прямоугольник маски,
+// сильно увеличенная карта) так и не пропадает, и не искажается: отсечение
+// замкнутого многоугольника полуплоскостью сохраняет число оборотов вокруг
+// каждой точки внутри неё, а добавленные рёбра лежат на сторонах
+// прямоугольника, за холстом, — покрытие в кадре то же и по правилу ненулевого
+// числа оборотов, и по правилу чётности. Раньше дальние точки прижимались к
+// пределу в 2²⁰ по осям порознь, и ребро с такой вершиной поворачивалось
+// вокруг видимой: наклонная граница уезжала в кадре на сотни пикселей.
+//
+// Контур с нечислом или бесконечностью отбрасывается целиком: пересечения с
+// прямоугольником у него не посчитать. Контур в пределах полей идёт в
+// растеризатор как есть, без копии.
+func (f *fillFeeder) feed(z *vector.Rasterizer, w, h int, c Contour, mapPt func(Point) (float32, float32)) bool {
+	if len(c.Points) < 2 {
+		return false
+	}
+	const lo = -fillClipPad
+	hiX, hiY := float32(w+fillClipPad), float32(h+fillClipPad)
+	inside := true
+	for _, p := range c.Points {
+		x, y := mapPt(p)
+		// Сравнение с нечислом ложно, поэтому условие — «в пределах».
+		if x >= lo && x <= hiX && y >= lo && y <= hiY {
 			continue
 		}
+		// Разность бесконечности или нечисла с собой — нечисло.
+		if x-x != 0 || y-y != 0 {
+			return false
+		}
+		inside = false
+	}
+	if inside {
 		x, y := mapPt(c.Points[0])
 		z.MoveTo(x, y)
 		for _, p := range c.Points[1:] {
@@ -410,6 +546,120 @@ func rasterNonzero(w, h int, contours []Contour, mapPt func(Point) (float32, flo
 			z.LineTo(px, py)
 		}
 		z.ClosePath()
+		return true
+	}
+
+	pts := f.a[:0]
+	for _, p := range c.Points {
+		x, y := mapPt(p)
+		pts = append(pts, fillPt{float64(x), float64(y)})
+	}
+	out := f.b[:0]
+	for side, lim := range [4]float64{lo, float64(hiX), lo, float64(hiY)} {
+		if len(pts) == 0 {
+			break
+		}
+		out = clipFillSide(out[:0], pts, side, lim)
+		pts, out = out, pts
+	}
+	// Буферы менялись местами; оба запоминаем с их ёмкостью.
+	f.a, f.b = pts, out
+	if len(pts) < 3 {
+		return false
+	}
+	z.MoveTo(float32(pts[0].x), float32(pts[0].y))
+	for _, p := range pts[1:] {
+		z.LineTo(float32(p.x), float32(p.y))
+	}
+	z.ClosePath()
+	return true
+}
+
+// clipFillSide отсекает замкнутый многоугольник src одной стороной
+// прямоугольника и дописывает результат в dst. side: 0 — x ≥ lim, 1 — x ≤ lim,
+// 2 — y ≥ lim, 3 — y ≤ lim.
+func clipFillSide(dst, src []fillPt, side int, lim float64) []fillPt {
+	// along — координата поперёк стороны; keep — она в оставляемой полуплоскости.
+	along := func(p fillPt) float64 {
+		if side < 2 {
+			return p.x
+		}
+		return p.y
+	}
+	keep := func(v float64) bool {
+		if side&1 == 0 {
+			return v >= lim
+		}
+		return v <= lim
+	}
+	// cross — точка ребра a–b на стороне. Координата поперёк стороны ставится
+	// ровно в предел: следующие проходы не должны увидеть её снаружи.
+	cross := func(a, b fillPt) fillPt {
+		t := (lim - along(a)) / (along(b) - along(a))
+		if side < 2 {
+			return fillPt{lim, a.y + t*(b.y-a.y)}
+		}
+		return fillPt{a.x + t*(b.x-a.x), lim}
+	}
+	prev := src[len(src)-1] // контур замкнут: первое ребро — замыкающее
+	prevIn := keep(along(prev))
+	for _, cur := range src {
+		curIn := keep(along(cur))
+		if curIn != prevIn {
+			dst = append(dst, cross(prev, cur))
+		}
+		if curIn {
+			dst = append(dst, cur)
+		}
+		prev, prevIn = cur, curIn
+	}
+	return dst
+}
+
+// finiteContours — для обводок: отбрасывает контуры, у которых хоть одна
+// точка после отображения на холст — нечисло, бесконечность или лежит дальше
+// maxRasterCoord: «nan» в списке точек или scale(3e38) в transform чужого SVG
+// не должны ронять отрисовку. Отсекать по холсту, как у заливок, нельзя:
+// обводка строится по самому контуру (пунктир, стыки), а отсечение добавило
+// бы в него рёбра по сторонам прямоугольника.
+func finiteContours(contours []Contour, mapPt func(Point) (float32, float32)) []Contour {
+	ok := func(c Contour) bool {
+		for _, p := range c.Points {
+			x, y := mapPt(p)
+			// Сравнение с нечислом ложно, поэтому условие — «в пределах».
+			if !(x > -maxRasterCoord && x < maxRasterCoord && y > -maxRasterCoord && y < maxRasterCoord) {
+				return false
+			}
+		}
+		return true
+	}
+	return filterContours(contours, ok)
+}
+
+// filterContours оставляет контуры, прошедшие ok; если прошли все — тот же
+// срез, без копии.
+func filterContours(contours []Contour, ok func(Contour) bool) []Contour {
+	for i, c := range contours {
+		if ok(c) {
+			continue
+		}
+		out := append([]Contour(nil), contours[:i]...)
+		for _, c := range contours[i+1:] {
+			if ok(c) {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	return contours
+}
+
+// rasterNonzero растеризует контуры правилом ненулевого числа оборотов.
+func rasterNonzero(w, h int, contours []Contour, mapPt func(Point) (float32, float32)) *image.Alpha {
+	z := vector.NewRasterizer(w, h)
+	var feeder fillFeeder
+	for _, c := range contours {
+		feeder.feed(z, w, h, c, mapPt)
 	}
 	m := image.NewAlpha(image.Rect(0, 0, w, h))
 	z.Draw(m, m.Bounds(), image.Opaque, image.Point{})
@@ -422,6 +672,8 @@ type evenOddBuf struct {
 	tmp *image.Alpha // покрытие одного контура
 	out *image.Alpha
 	z   vector.Rasterizer
+
+	feeder fillFeeder
 }
 
 func newEvenOddBuf(w, h int) *evenOddBuf {
@@ -439,18 +691,11 @@ func (b *evenOddBuf) raster(contours []Contour, mapPt func(Point) (float32, floa
 	clear(b.acc)
 	size := b.tmp.Bounds().Size()
 	for _, c := range contours {
-		if len(c.Points) < 2 {
+		b.z.Reset(size.X, size.Y)
+		if !b.feeder.feed(&b.z, size.X, size.Y, c, mapPt) {
 			continue
 		}
 		clear(b.tmp.Pix)
-		b.z.Reset(size.X, size.Y)
-		x, y := mapPt(c.Points[0])
-		b.z.MoveTo(x, y)
-		for _, p := range c.Points[1:] {
-			px, py := mapPt(p)
-			b.z.LineTo(px, py)
-		}
-		b.z.ClosePath()
 		b.z.Draw(b.tmp, b.tmp.Bounds(), image.Opaque, image.Point{})
 		for idx, mv := range b.tmp.Pix {
 			if mv == 0 {
@@ -477,6 +722,7 @@ func (b *evenOddBuf) raster(contours []Contour, mapPt func(Point) (float32, floa
 // rasterStroke растеризует обводку контуров толщиной sw (пиксели), рисуя
 // каждый сегмент прямоугольником-квадом (без сложных стыков/капов).
 func rasterStroke(w, h int, contours []Contour, sw float64, mapPt func(Point) (float32, float32)) *image.Alpha {
+	contours = finiteContours(contours, mapPt)
 	z := vector.NewRasterizer(w, h)
 	half := float32(sw / 2)
 	for _, c := range contours {

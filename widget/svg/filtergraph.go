@@ -35,6 +35,12 @@ type filterPrim struct {
 	merge  []string // merge: входы по порядку, снизу вверх
 }
 
+// maxFilterPrims — предел примитивов в одном фильтре (и входов одного
+// feMerge). Настоящие фильтры обходятся десятком; фильтр из тысяч примитивов
+// с именованными результатами держал бы в памяти тысячи слоёв разом.
+// Фильтр длиннее пропускается целиком, как фильтр с неизвестным примитивом.
+const maxFilterPrims = 64
+
 // primKind — вид примитива графа по имени элемента; пусто — графу неизвестен.
 func primKind(local string) string {
 	switch strings.ToLower(local) {
@@ -156,6 +162,11 @@ func (b *builder) buildFilterGraph(f *xnode, t Matrix) (*FilterGraph, bool) {
 				}
 				fp.merge = append(fp.merge, in)
 			}
+		}
+		// Каждый примитив — ещё один слой размером с картинку, а именованные
+		// результаты живут до конца фильтра.
+		if len(g.prims) >= maxFilterPrims || len(fp.merge) > maxFilterPrims {
+			return nil, false
 		}
 		g.prims = append(g.prims, fp)
 		if fp.result != "" {

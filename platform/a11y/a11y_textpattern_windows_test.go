@@ -484,7 +484,7 @@ func TestUIAText_BoundingRectanglesAreElementRect(t *testing.T) {
 		idx := int32(i)
 		procSafeArrayGetElement.Call(sa, uintptr(unsafe.Pointer(&idx)), uintptr(unsafe.Pointer(&got[i])))
 	}
-	want := e.b.boundsOf(e.id)
+	want := e.live().boundsOf(e.id)
 	if got != [4]float64{want.left, want.top, want.width, want.height} || want.width == 0 {
 		t.Errorf("прямоугольник %v, ждал рамку элемента %+v", got, want)
 	}
@@ -760,19 +760,63 @@ func TestUIAText_SafeArrayOwnsRanges(t *testing.T) {
 	}
 }
 
-// Остановка моста снимает диапазоны, которые клиент не отпустил.
-func TestUIAText_BridgeStopForgetsRanges(t *testing.T) {
+// Диапазон, который клиент не отпустил, переживает снятие моста: UIA зовёт
+// методы по его указателю сама, и память под ним обязана жить до последнего
+// Release. Моста он при этом не держит, в движок не ходит и элемент наружу не
+// отдаёт; Release снимает его с регистрации.
+func TestUIAText_RangeOutlivesBridgeStop(t *testing.T) {
 	sc := newTextScene(t)
 	e := sc.elemFor(t, sc.tb)
 	base := uiaLiveRanges()
-	_ = sc.docRange(t, e)
-	_ = sc.docRange(t, e)
+	r1 := sc.docRange(t, e)
+	r2 := sc.docRange(t, e)
 	if got := uiaLiveRanges(); got != base+2 {
 		t.Fatalf("зарегистрировано %d, ждал %d", got, base+2)
 	}
-	uiaForgetRangesOf(sc.b)
+	isolateUIAStop(t, func(uintptr) {}, func() {})
+	registerUIABridge(sc.b, 0x6001)
+	sc.b.Stop()
+	sc.b.stopWork.Wait()
+
+	if got := uiaLiveRanges(); got != base+2 {
+		t.Fatalf("снятие моста сняло с регистрации диапазоны клиента: %d, ждал %d", got, base+2)
+	}
+	tr := uiaLookupRange(r1)
+	if tr == nil || tr.elem != e {
+		t.Fatal("диапазон клиента не найден после снятия моста")
+	}
+	if e.b.Load() != nil || uiaLookup(e.simplePtr()) != nil {
+		t.Error("элемент диапазона держит мост или остался зарегистрирован без ссылок")
+	}
+	out, n := new(uintptr), new(int32) // ячейки ответа — в куче (см. comCall)
+	calls := map[string]uintptr{
+		"GetText":               comCall(r1, slotRangeGetText, ^uintptr(0), uintptr(unsafe.Pointer(out))),
+		"Clone":                 comCall(r1, slotRangeClone, uintptr(unsafe.Pointer(out))),
+		"GetBoundingRectangles": comCall(r1, slotRangeBoundingRects, uintptr(unsafe.Pointer(out))),
+		"GetEnclosingElement":   comCall(r1, slotRangeEnclosing, uintptr(unsafe.Pointer(out))),
+		"Select":                comCall(r1, slotRangeSelect),
+		"Move":                  comCall(r1, slotRangeMove, 0, 1, uintptr(unsafe.Pointer(n))),
+		"Compare":               comCall(r1, slotRangeCompare, r2, uintptr(unsafe.Pointer(n))),
+	}
+	for name, hr := range calls {
+		if hr != uiaEElementNotAvailable {
+			t.Errorf("%s у диапазона снятого моста: hr=%#x, ждал UIA_E_ELEMENTNOTAVAILABLE", name, hr)
+		}
+	}
+	if *out != 0 {
+		t.Errorf("диапазон снятого моста отдал наружу указатель %#x", *out)
+	}
+	if got := uiaLiveRanges(); got != base+2 {
+		t.Errorf("обращения к диапазону снятого моста завели новые: %d, ждал %d", got, base+2)
+	}
+	if left := comCall(r1, slotAddRef); left != 2 {
+		t.Errorf("AddRef у диапазона снятого моста: %d, ждал 2", left)
+	}
+	comCall(r1, slotRelease)
+	rangeRelease(r1)
+	rangeRelease(r2)
 	if got := uiaLiveRanges(); got != base {
-		t.Errorf("после остановки моста осталось %d, ждал %d", got, base)
+		t.Errorf("после Release осталось диапазонов %d, ждал %d", got, base)
 	}
 }
 

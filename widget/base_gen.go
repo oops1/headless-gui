@@ -259,6 +259,17 @@ func StepAnimations(now time.Time) bool { return base.StepAnimations(now) }
 // своей горутине.
 func StepAnimationsFor(key any, now time.Time) bool { return base.StepAnimationsFor(key, now) }
 
+// StepAnimationsLive — StepAnimationsFor для РАБОТАЮЩЕГО цикла: now — часы
+// процесса (time.Now()), а не придуманное время.
+//
+// Разница одна. Анимация, заведённая только что (не больше пары кадров
+// назад), идёт с момента создания, а не с этого шага: её заводит ввод, шаг
+// приходит на ближайшем тике, и отсчёт с шага отдавал бы первому тику
+// прогресс ноль — ответ на ввод опаздывал бы на кадр. StepAnimations и
+// StepAnimationsFor заводят часы на самом шаге, каким бы ни было now: ими
+// шагают тесты и приложения со своим временем.
+func StepAnimationsLive(key any, now time.Time) bool { return base.StepAnimationsLive(key, now) }
+
 // AnimationsActive сообщает, есть ли зарегистрированные анимации.
 //
 // Движок этим НЕ решает, готовить ли кадр: анимация сама заявляет, что

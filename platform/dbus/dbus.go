@@ -166,37 +166,69 @@ func dbusSigOfType(t reflect.Type) (string, error) {
 	return "", fmt.Errorf("dbus: неподдерживаемый тип %s", t)
 }
 
+// dbusMaxDepth — предел вложенности контейнеров (массивов, структур,
+// вариантов) и в сигнатуре, и в разбираемом значении. Спецификация D-Bus
+// разрешает по 32 уровня массивов и структур — 64 всего. Без предела
+// сообщение из вложенных друг в друга вариантов (по три байта на уровень)
+// уводило разбор в рекурсию на миллионы уровней — до исчерпания стека, а это
+// не паника, которую можно перехватить, а гибель процесса.
+const dbusMaxDepth = 64
+
 // dbusSigNext возвращает индекс ПОСЛЕ первого полного типа в sig[i:].
 // Например для "a{sv}i" при i=0 вернёт 5.
+//
+// Сигнатуру присылает чужой процесс (тело вызова, тип внутри варианта), так
+// что разбор — полный, со всей вложенностью: скобка без пары, чужая
+// закрывающая скобка внутри («({)}») и вложенность глубже dbusMaxDepth —
+// ошибка, а не «как-нибудь разберём». Раньше считались только скобки одного
+// вида, и такая сигнатура доходила до декодера, который резал её по индексам.
 func dbusSigNext(sig string, i int) (int, error) {
-	if i >= len(sig) {
+	return dbusSigNextDepth(sig, i, 0)
+}
+
+func dbusSigNextDepth(sig string, i, depth int) (int, error) {
+	if i < 0 || i >= len(sig) {
 		return 0, errors.New("dbus: обрыв сигнатуры")
+	}
+	if depth > dbusMaxDepth {
+		return 0, errors.New("dbus: слишком глубокая вложенность в сигнатуре")
 	}
 	switch sig[i] {
 	case 'y', 'b', 'n', 'q', 'i', 'u', 'x', 't', 'd', 's', 'o', 'g', 'v', 'h':
 		return i + 1, nil
 	case 'a':
-		return dbusSigNext(sig, i+1)
+		return dbusSigNextDepth(sig, i+1, depth+1)
 	case '(', '{':
-		open, close := sig[i], byte(')')
-		if open == '{' {
+		close := byte(')')
+		if sig[i] == '{' {
 			close = '}'
 		}
-		depth := 0
-		for j := i; j < len(sig); j++ {
-			switch sig[j] {
-			case open:
-				depth++
-			case close:
-				depth--
-				if depth == 0 {
-					return j + 1, nil
-				}
+		j := i + 1
+		for j < len(sig) && sig[j] != close {
+			next, err := dbusSigNextDepth(sig, j, depth+1)
+			if err != nil {
+				return 0, err
 			}
+			j = next
 		}
-		return 0, errors.New("dbus: незакрытая скобка в сигнатуре")
+		if j >= len(sig) {
+			return 0, errors.New("dbus: незакрытая скобка в сигнатуре")
+		}
+		return j + 1, nil
 	}
 	return 0, fmt.Errorf("dbus: неизвестный код типа %q", sig[i])
+}
+
+// dbusSigSingle проверяет, что sig — ровно один полный тип.
+func dbusSigSingle(sig string) error {
+	end, err := dbusSigNext(sig, 0)
+	if err != nil {
+		return err
+	}
+	if end != len(sig) {
+		return fmt.Errorf("dbus: в сигнатуре %q больше одного типа", sig)
+	}
+	return nil
 }
 
 // dbusSigSplit разбивает сигнатуру на список полных типов.
@@ -538,7 +570,20 @@ type dbusDec struct {
 	buf []byte
 	pos int
 	le  bool // порядок байт отправителя
+	// depth — текущая вложенность контейнеров (см. dbusMaxDepth).
+	depth int
 }
+
+// enter отмечает вход в контейнер; за ним обязан идти leave.
+func (d *dbusDec) enter() error {
+	d.depth++
+	if d.depth > dbusMaxDepth {
+		return errors.New("dbus: слишком глубокая вложенность значения")
+	}
+	return nil
+}
+
+func (d *dbusDec) leave() { d.depth-- }
 
 func (d *dbusDec) order() binary.ByteOrder {
 	if d.le {
@@ -558,7 +603,9 @@ func (d *dbusDec) align(n int) error {
 }
 
 func (d *dbusDec) take(n int) ([]byte, error) {
-	if d.pos+n > len(d.buf) {
+	// n — из длины, присланной отправителем; в таком виде проверка не
+	// переполняется и на 32-битной платформе, где длина от 2 ГБ отрицательна.
+	if n < 0 || n > len(d.buf)-d.pos {
 		return nil, errors.New("dbus: обрыв данных")
 	}
 	b := d.buf[d.pos : d.pos+n]
@@ -603,6 +650,9 @@ func (d *dbusDec) str() (string, error) {
 	n, err := d.u32()
 	if err != nil {
 		return "", err
+	}
+	if uint64(n) >= uint64(len(d.buf)) {
+		return "", errors.New("dbus: обрыв данных")
 	}
 	b, err := d.take(int(n) + 1) // +NUL
 	if err != nil {
@@ -673,6 +723,15 @@ func (d *dbusDec) decode(sig string) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Тип внутри варианта называет отправитель: он обязан быть ровно
+		// одним полным типом.
+		if err := dbusSigSingle(vs); err != nil {
+			return nil, err
+		}
+		if err := d.enter(); err != nil {
+			return nil, err
+		}
+		defer d.leave()
 		val, err := d.decode(vs)
 		if err != nil {
 			return nil, err
@@ -687,6 +746,13 @@ func (d *dbusDec) decode(sig string) (any, error) {
 }
 
 func (d *dbusDec) decodeArray(sig string) (any, error) {
+	if err := dbusSigSingle(sig); err != nil {
+		return nil, err
+	}
+	if err := d.enter(); err != nil {
+		return nil, err
+	}
+	defer d.leave()
 	elemSig := sig[1:]
 	n, err := d.u32()
 	if err != nil {
@@ -698,9 +764,17 @@ func (d *dbusDec) decodeArray(sig string) (any, error) {
 	if err := d.align(dbusAlignOf(elemSig[0])); err != nil {
 		return nil, err
 	}
-	end := d.pos + int(n)
-	if end > len(d.buf) {
+	if uint64(n) > uint64(len(d.buf)-d.pos) {
 		return nil, errors.New("dbus: массив выходит за границу сообщения")
+	}
+	end := d.pos + int(n)
+	// Элемент, не занявший ни байта (пустая структура «()»), оставил бы цикл
+	// на месте навсегда — с растущим списком значений в придачу.
+	stuck := func(start int) error {
+		if d.pos <= start {
+			return errors.New("dbus: элемент массива нулевого размера")
+		}
+		return nil
 	}
 
 	// Словарь: строковые ключи собираем в map[string]any (типовой случай a{sv}),
@@ -710,8 +784,16 @@ func (d *dbusDec) decodeArray(sig string) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Запись словаря — ровно ключ и значение: «{s}» и «{sii}» не годятся.
+		vEnd, err := dbusSigNext(elemSig, kEnd)
+		if err != nil {
+			return nil, err
+		}
+		if vEnd != len(elemSig)-1 {
+			return nil, fmt.Errorf("dbus: запись словаря %q — не пара ключ-значение", elemSig)
+		}
 		keySig := elemSig[1:kEnd]
-		valSig := elemSig[kEnd : len(elemSig)-1]
+		valSig := elemSig[kEnd:vEnd]
 		strKey := keySig == "s" || keySig == "o" || keySig == "g"
 		m := map[string]any{}
 		var pairs []dbusDictEntry
@@ -731,6 +813,9 @@ func (d *dbusDec) decodeArray(sig string) (any, error) {
 				m[fmt.Sprint(k)] = v
 			} else {
 				pairs = append(pairs, dbusDictEntry{Key: k, Val: v})
+			}
+			if d.pos > end {
+				return nil, errors.New("dbus: запись словаря выходит за границу массива")
 			}
 		}
 		d.pos = end
@@ -764,8 +849,12 @@ func (d *dbusDec) decodeArray(sig string) (any, error) {
 	}
 	out := []any{}
 	for d.pos < end {
+		start := d.pos
 		v, err := d.decode(elemSig)
 		if err != nil {
+			return nil, err
+		}
+		if err := stuck(start); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
@@ -775,6 +864,18 @@ func (d *dbusDec) decodeArray(sig string) (any, error) {
 }
 
 func (d *dbusDec) decodeStruct(sig string) (any, error) {
+	// Сигнатура обязана быть одной закрытой структурой: «(» без пары раньше
+	// давал срез [1:0] — панику в цикле чтения шины.
+	if err := dbusSigSingle(sig); err != nil {
+		return nil, err
+	}
+	if len(sig) < 2 || sig[0] != '(' {
+		return nil, fmt.Errorf("dbus: %q — не структура", sig)
+	}
+	if err := d.enter(); err != nil {
+		return nil, err
+	}
+	defer d.leave()
 	fields, err := dbusSigSplit(sig[1 : len(sig)-1])
 	if err != nil {
 		return nil, err
@@ -926,9 +1027,13 @@ func dbusMessageLen(buf []byte) (int, bool) {
 	}
 	bodyLen := ord.Uint32(buf[4:8])
 	fieldsLen := ord.Uint32(buf[12:16])
-	hdr := dbusFixedHeader + int(fieldsLen)
-	hdr = (hdr + 7) &^ 7
-	return hdr + int(bodyLen), true
+	// Сумма — в 64 битах: на 32-битной платформе две длины по 2 ГБ
+	// складывались в небольшое число и проходили проверку предела.
+	total := (uint64(dbusFixedHeader)+uint64(fieldsLen)+7)&^7 + uint64(bodyLen)
+	if total > math.MaxInt32 {
+		return math.MaxInt32, true
+	}
+	return int(total), true
 }
 
 // Unmarshal разбирает одно сообщение целиком.
@@ -986,7 +1091,7 @@ func Unmarshal(buf []byte) (*Message, error) {
 	if err := d.align(8); err != nil {
 		return nil, err
 	}
-	if d.pos+int(bodyLen) > len(buf) {
+	if uint64(bodyLen) > uint64(len(buf)-d.pos) {
 		return nil, errors.New("dbus: тело выходит за границу буфера")
 	}
 	if m.Sig != "" && bodyLen > 0 {

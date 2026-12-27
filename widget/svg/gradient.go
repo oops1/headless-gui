@@ -358,6 +358,12 @@ func (p *gradPainter) at(x, y int) color.RGBA {
 }
 
 func lutIndex(t float64, m SpreadMethod) int {
+	// Вырожденный градиент (нулевой вектор, transform с переполнением) даёт
+	// бесконечность или нечисло: repeat и reflect превращают их в нечисло, а
+	// его перевод в целое — индекс далеко за таблицей.
+	if math.IsNaN(t) || math.IsInf(t, 0) {
+		t = 0
+	}
 	switch m {
 	case SpreadRepeat:
 		t -= math.Floor(t)

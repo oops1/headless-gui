@@ -77,7 +77,7 @@ func (w *X11Window) SetSize(width, height int) {
 		w.x11ShmResize(width, height)
 		return
 	}
-	if w.maximized || w.fs.on.Load() {
+	if w.maximized.Load() || w.fs.on.Load() {
 		w.sz.restoreW, w.sz.restoreH = width, height
 		w.sz.mu.Unlock()
 		return
@@ -125,7 +125,7 @@ func (w *X11Window) x11NoteConfigureSize(newW, newH int) bool {
 func (w *X11Window) x11ApplyRestoreSize() {
 	w.sz.mu.Lock()
 	rw, rh := w.sz.restoreW, w.sz.restoreH
-	if rw <= 0 || rh <= 0 || w.wid == 0 || w.maximized || w.fs.on.Load() {
+	if rw <= 0 || rh <= 0 || w.wid == 0 || w.maximized.Load() || w.fs.on.Load() {
 		w.sz.mu.Unlock()
 		return
 	}

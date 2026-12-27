@@ -169,6 +169,15 @@ func (w *Window) titleTabDragMove(pt image.Point) bool {
 	}
 	tt.dragDX = dx
 
+	// Прямоугольники — с последней отрисовки, а она кладёт вкладку, которую
+	// тащат, уже со сдвигом за курсором. Возвращаем её на место в ряду: иначе
+	// сдвиг прибавился бы второй раз, и вкладка менялась бы с соседом, пройдя
+	// половину положенного пути.
+	if tt.shiftIdx >= 0 && tt.shiftIdx < len(tt.tabRects) {
+		tt.tabRects[tt.shiftIdx] = tt.tabRects[tt.shiftIdx].Sub(image.Pt(tt.shiftDX, 0))
+	}
+	tt.shiftIdx, tt.shiftDX = -1, 0
+
 	// Куда вкладка метит: по середине её смещённого прямоугольника.
 	cur := tt.tabRects[idx]
 	center := cur.Min.X + dx + cur.Dx()/2
@@ -195,14 +204,50 @@ func (w *Window) titleTabDragMove(pt image.Point) bool {
 			tt.pressIdx = target
 			// Точка отсчёта переезжает вместе со вкладкой — иначе смещение
 			// посчиталось бы дважды и вкладка «убежала» бы от курсора.
-			if target < len(tt.tabRects) && idx < len(tt.tabRects) {
-				tt.pressAt.X += tt.tabRects[target].Min.X - tt.tabRects[idx].Min.X
+			if shift, ok := reorderTabRects(tt.tabRects, idx, target); ok {
+				tt.pressAt.X += shift
 				tt.dragDX = pt.X - tt.pressAt.X
 			}
 			tt.mu.Unlock()
 		}
 	}
 	return true
+}
+
+// reorderTabRects переставляет прямоугольники вслед за вкладкой, переехавшей
+// из from в to, и возвращает, на сколько сдвинулось её место в ряду.
+//
+// Кадра между двумя движениями мыши может не быть, и следующее движение
+// считало бы по прежней разметке: под номером вкладки лежал бы прямоугольник
+// её соседа. Место считается по ширинам, а не по разнице левых краёв: у
+// вкладок разной ширины, уехавших вправо, эти величины не совпадают.
+func reorderTabRects(rects []image.Rectangle, from, to int) (shift int, ok bool) {
+	lo, hi := from, to
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	if lo < 0 || hi >= len(rects) {
+		return 0, false
+	}
+	for i := lo; i <= hi; i++ {
+		if rects[i].Empty() {
+			return 0, false // часть ряда за краем полосы: разметит отрисовка
+		}
+	}
+	old := rects[from]
+	x := rects[lo].Min.X
+	if from < to {
+		copy(rects[from:to], rects[from+1:to+1])
+	} else {
+		copy(rects[to+1:from+1], rects[to:from])
+	}
+	rects[to] = old
+	for i := lo; i <= hi; i++ {
+		w := rects[i].Dx()
+		rects[i].Min.X, rects[i].Max.X = x, x+w
+		x += w + titleTabGap
+	}
+	return rects[to].Min.X - old.Min.X, true
 }
 
 // titleTabDragEnd завершает перетаскивание. Возвращает true, если оно шло:
@@ -218,6 +263,12 @@ func (w *Window) titleTabDragEnd() bool {
 	tt.pressIdx = -1
 	tt.dragging = false
 	tt.dragDX = 0
+	// Вкладка вернулась в ряд: до следующей отрисовки нажатия и наведение
+	// должны искать её там, а не под ушедшим курсором.
+	if tt.shiftIdx >= 0 && tt.shiftIdx < len(tt.tabRects) {
+		tt.tabRects[tt.shiftIdx] = tt.tabRects[tt.shiftIdx].Sub(image.Pt(tt.shiftDX, 0))
+	}
+	tt.shiftIdx, tt.shiftDX = -1, 0
 	tt.mu.Unlock()
 	if was {
 		w.Invalidate()

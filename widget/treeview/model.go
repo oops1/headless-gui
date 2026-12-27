@@ -150,10 +150,11 @@ func (item *TreeViewItem) DisplayText() string {
 // AddChild добавляет дочерний узел.
 func (item *TreeViewItem) AddChild(child *TreeViewItem) {
 	child.parent = item
-	child.depth = item.depth + 1
+	// Глубину — всему поддереву: ребёнок мог прийти с потомками (перенос
+	// MoveNode, ветка, собранная заранее), и у них осталась бы прежняя.
+	child.updateDepthRecursive(item.depth + 1)
 	item.Children = append(item.Children, child)
 
-	// Рекурсивно обновляем depth и owner
 	if item.owner != nil {
 		child.setOwnerRecursive(item.owner)
 	}
@@ -170,7 +171,7 @@ func (item *TreeViewItem) InsertChild(index int, child *TreeViewItem) {
 	}
 
 	child.parent = item
-	child.depth = item.depth + 1
+	child.updateDepthRecursive(item.depth + 1) // с потомками, как в AddChild
 
 	item.Children = append(item.Children, nil)
 	copy(item.Children[index+1:], item.Children[index:])
@@ -186,10 +187,7 @@ func (item *TreeViewItem) InsertChild(index int, child *TreeViewItem) {
 func (item *TreeViewItem) RemoveChild(child *TreeViewItem) {
 	for i, c := range item.Children {
 		if c == child {
-			item.Children = append(item.Children[:i], item.Children[i+1:]...)
-			child.parent = nil
-			child.setOwnerRecursive(nil)
-			item.invalidateOwner()
+			item.removeChildAt(i, true)
 			return
 		}
 	}
@@ -200,11 +198,28 @@ func (item *TreeViewItem) RemoveChildAt(index int) {
 	if index < 0 || index >= len(item.Children) {
 		return
 	}
+	item.removeChildAt(index, true)
+}
+
+// removeChildAt — тело RemoveChild и RemoveChildAt. recheck — выделение дерева
+// сверить со структурой при ближайшей пересборке списка строк
+// (TreeView.markSelectionStale). Само удаление выделение не трогает и событий
+// не шлёт: приложение, пересобирающее детей вручную, тут же возвращает те же
+// узлы — и выделение обязано их дождаться. Перенос узла (MoveNode) вынимает
+// его без сверки: узел сразу встаёт на новое место.
+func (item *TreeViewItem) removeChildAt(index int, recheck bool) {
 	child := item.Children[index]
-	item.Children = append(item.Children[:index], item.Children[index+1:]...)
+	tv := item.owner
+	last := len(item.Children) - 1
+	copy(item.Children[index:], item.Children[index+1:])
+	item.Children[last] = nil // хвост массива не держит удалённый узел
+	item.Children = item.Children[:last]
 	child.parent = nil
 	child.setOwnerRecursive(nil)
 	item.invalidateOwner()
+	if recheck && tv != nil {
+		tv.markSelectionStale()
+	}
 }
 
 // HasChildren возвращает true, если у узла есть дочерние элементы.
@@ -224,12 +239,17 @@ func (item *TreeViewItem) Depth() int {
 
 // ClearChildren удаляет все дочерние узлы.
 func (item *TreeViewItem) ClearChildren() {
+	removed := len(item.Children)
 	for _, c := range item.Children {
 		c.parent = nil
 		c.setOwnerRecursive(nil)
 	}
+	clear(item.Children) // срез нулевой длины не должен держать удалённые узлы
 	item.Children = item.Children[:0]
 	item.invalidateOwner()
+	if tv := item.owner; tv != nil && removed > 0 {
+		tv.markSelectionStale() // выделение сверится при пересборке списка строк
+	}
 }
 
 // SetItemsSource привязывает ObservableCollection для автоматической

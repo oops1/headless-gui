@@ -64,6 +64,11 @@ func (win *Window) installModalHost() {
 	setter.SetModalHost(h)
 }
 
+// newHostedEngine создаёт вторичный движок диалога или плавающей панели.
+// Переменная, чтобы тесты видели каждый созданный движок и могли проверить,
+// что он остановлен.
+var newHostedEngine = engine.New
+
 // ── dialogHost ───────────────────────────────────────────────────────────────
 
 // dialogHost реализует engine.ModalHost поверх Win32: каждый модальный диалог
@@ -75,6 +80,9 @@ type dialogHost struct {
 
 	mu    sync.Mutex
 	stack []*hostedModal
+	// down — хост снесён (teardownAll: окно закрыто). Диалог, показанный
+	// после этого обработчиком на горутине движка, своего окна не получит.
+	down bool
 }
 
 // hostedModal — одна модалка, показанная в собственном окне.
@@ -82,8 +90,13 @@ type hostedModal struct {
 	dlg   *widget.Dialog
 	owner native.NativeWindow // окно, отключаемое на время этой модалки
 
+	// Заполняются в prepare() — на горутине, позвавшей ShowModal: вторичный
+	// движок с настройками родителя, масштаб и логический размер диалога.
+	eng    *engine.Engine
+	scale  float64
+	dw, dh int
+
 	// Заполняются в create() (на UI-потоке).
-	eng       *engine.Engine
 	native    native.NativeWindow
 	surf      *surface
 	popupHost *popupHost // хост popup-оверлеев диалога (nil без поддержки)
@@ -103,6 +116,15 @@ func (h *dialogHost) ShowModal(m widget.ModalWidget) bool {
 	}
 
 	h.mu.Lock()
+	if h.down {
+		// Окно уже закрыто, хост снесён: окно диалога поднимать не на чем, а
+		// его движок остался бы в реестрах процесса. Для приложения это тот
+		// же исход, что у диалога, открытого в момент закрытия окна: он наш
+		// и уже закрыт — ждать ответа вечно ему не придётся.
+		h.mu.Unlock()
+		h.notifyClosed(dlg)
+		return true
+	}
 	var owner native.NativeWindow
 	if n := len(h.stack); n > 0 {
 		owner = h.stack[n-1].native
@@ -121,8 +143,80 @@ func (h *dialogHost) ShowModal(m widget.ModalWidget) bool {
 	h.stack = append(h.stack, hm)
 	h.mu.Unlock()
 
+	// Вторичный движок — здесь, а не в create: настройки текста он снимает с
+	// движка окна под его замком кадра, а потоку окна этот замок ждать нельзя
+	// (adoptHostedText). Вызывающий только что брал тот же замок в
+	// Engine.ShowModal — новой точки ожидания здесь нет.
+	if !h.prepare(hm) {
+		// Окно закрыли, пока движок строился: teardownAll уже снял диалог со
+		// стека и сообщил приложению о закрытии (NotifyModalClosed). Диалог
+		// по-прежнему «наш» — в холст закрытого окна он не идёт.
+		return true
+	}
+	// create может и не дойти — окно ОС уничтожено, и поток окна вызов
+	// отбросил: диалог с движком остаётся в стеке, и teardownAll (разборка
+	// окна идёт следом за его уничтожением) остановит движок и сообщит
+	// приложению о закрытии.
 	h.invoker().InvokeOnUIThread(func() { h.create(hm) })
 	return true
+}
+
+// prepare строит вторичный движок модалки и даёт ему настройки движка окна.
+// Выполняется на горутине, позвавшей ShowModal, — не на потоке окна. Диалог
+// без размера движка не получает: create увидит это и снимет его со стека.
+//
+// false — диалог снесли, пока движок строился (teardownAll при закрытии
+// окна): движок остановлен здесь же, create звать незачем. Иначе teardown,
+// прошедший раньше записи движка, его не видел, а create до уничтоженного
+// окна ОС не доходит — движок жил бы до выхода из процесса.
+func (h *dialogHost) prepare(hm *hostedModal) bool {
+	scale := h.parent.scale
+	if scale <= 0 {
+		scale = 1
+	}
+	b := hm.dlg.Bounds()
+	dw, dh := b.Dx(), b.Dy()
+	if dw <= 0 || dh <= 0 {
+		return true
+	}
+	// Вторичный движок ровно по размеру диалога.
+	fps := h.parent.maxFPS
+	if fps <= 0 {
+		fps = 60
+	}
+	eng := newHostedEngine(dw, dh, fps)
+	if scale != 1 {
+		eng.SetScale(scale)
+	}
+	// Профиль движения — у окна тот же, что у родителя: удалённый или
+	// «без движения» стол не должен анимировать свои диалоги.
+	inheritMotionProfile(eng, h.parent)
+	// Текст — тоже: шрифты приложения, слой качества и текст «как в
+	// системе» не должны обрываться на окне диалога. Движок встаёт в стек
+	// (список получателей слоя) до копии — смена настройки ОС его не минует.
+	gone := false
+	h.parent.adoptHostedText(eng, func() {
+		h.mu.Lock()
+		if gone = hm.tornDown || h.down; !gone {
+			hm.eng, hm.scale, hm.dw, hm.dh = eng, scale, dw, dh
+		}
+		h.mu.Unlock()
+	})
+	if gone {
+		go eng.Stop() // своей горутиной: Stop ждёт цикл движка
+		return false
+	}
+	return true
+}
+
+// discardLocked снимает со стека модалку, окно которой не поднимется, и
+// останавливает её движок, если prepare успел его создать (при удержанном
+// h.mu; Stop — своей горутиной: он ждёт цикл движка).
+func (h *dialogHost) discardLocked(hm *hostedModal) {
+	h.removeLocked(hm)
+	if hm.eng != nil {
+		go hm.eng.Stop()
+	}
 }
 
 // CloseModal — engine.ModalHost. Закрываем через вторичный движок (его
@@ -168,39 +262,19 @@ func (h *dialogHost) CloseModal(m widget.ModalWidget) bool {
 // UI-потоке (через InvokeOnUIThread).
 func (h *dialogHost) create(hm *hostedModal) {
 	h.mu.Lock()
-	if hm.closed {
-		// Закрыли до создания — просто выкидываем из стека.
-		h.removeLocked(hm)
+	eng := hm.eng
+	if hm.closed || eng == nil {
+		// Закрыли до создания (или диалог без размера — движка нет) —
+		// выкидываем из стека; движок, если был, останавливаем.
+		h.discardLocked(hm)
 		h.mu.Unlock()
 		return
 	}
+	// Движок, масштаб и размер — из prepare (горутина, позвавшая ShowModal).
+	scale, dw, dh := hm.scale, hm.dw, hm.dh
 	h.mu.Unlock()
 
 	dlg := hm.dlg
-	scale := h.parent.scale
-	if scale <= 0 {
-		scale = 1
-	}
-	b := dlg.Bounds()
-	dw, dh := b.Dx(), b.Dy()
-	if dw <= 0 || dh <= 0 {
-		h.mu.Lock()
-		h.removeLocked(hm)
-		h.mu.Unlock()
-		return
-	}
-	// Вторичный движок ровно по размеру диалога.
-	fps := h.parent.maxFPS
-	if fps <= 0 {
-		fps = 60
-	}
-	eng := engine.New(dw, dh, fps)
-	if scale != 1 {
-		eng.SetScale(scale)
-	}
-	// Профиль движения — у окна тот же, что у родителя: удалённый или
-	// «без движения» стол не должен анимировать свои диалоги.
-	inheritMotionProfile(eng, h.parent)
 	// Синхронизирует глобальный widget.SetScreenBounds(dw,dh) под диалог.
 	eng.SetResolution(dw, dh)
 
@@ -259,10 +333,16 @@ func (h *dialogHost) create(hm *hostedModal) {
 	if dlg.CornerRadius > 0 {
 		// ОС с прямыми углами окна (Windows 10, X11) — корпус диалога тоже
 		// прямой, иначе в углах окна виден фон за скруглением.
-		if cr, ok := nw.(cornerRounder); ok && !cr.RoundsCorners() {
-			dlg.SquareCorners = true
+		// Значением, а не только включением: диалог показывают повторно, и
+		// источник тени окна с прошлого раза мог смениться.
+		if cr, ok := nw.(cornerRounder); ok {
+			dlg.SquareCorners = !cr.RoundsCorners()
 		}
 	}
+	// Окно ОС само срезает углы и рисует рамку (Windows 11) — диалог своего
+	// контура не рисует: на углах он расходился бы с рамкой ОС (GG-99).
+	sf, ok := nw.(systemFramer)
+	dlg.SystemFrame = ok && sf.DrawsFrame()
 
 	// Owner + модальность.
 	if ow, ok := nw.(ownedWindow); ok {
@@ -344,6 +424,17 @@ func (h *dialogHost) create(hm *hostedModal) {
 	// Отмена — обработчик диалога, поэтому выполняется на горутине его движка.
 	nw.SetOnClose(func() bool {
 		surf.post(func() {
+			h.mu.Lock()
+			gone := hm.tornDown
+			h.mu.Unlock()
+			if gone {
+				return // закрыт кнопкой, пока WM_CLOSE ждал очереди: ответ уже дан
+			}
+			// Диалог вправе отказать, как на Escape и ✕ (OnClosing): иначе
+			// Alt+F4 снимал непрерываемый диалог ожидания при идущей работе.
+			if !dlg.CanClose() {
+				return
+			}
 			dlg.OnCancel()
 			h.teardown(hm)
 		})
@@ -465,13 +556,19 @@ func (h *dialogHost) teardown(hm *hostedModal) {
 		}
 	})
 
-	// Диалог в собственном окне ОС закрывается мимо CloseModal главного
-	// движка: его закрывает вторичный движок окна. Без этого приложение не
-	// узнавало о закрытии — в том числе крестиком окна и Alt+F4 (GG-82).
+	h.notifyClosed(hm.dlg)
+}
+
+// notifyClosed сообщает приложению о закрытии диалога через движок окна.
+//
+// Диалог в собственном окне ОС закрывается мимо CloseModal главного движка:
+// его закрывает вторичный движок окна. Без этого приложение не узнавало о
+// закрытии — в том числе крестиком окна и Alt+F4 (GG-82).
+func (h *dialogHost) notifyClosed(dlg *widget.Dialog) {
 	if n, ok := h.parent.eng.(interface {
 		NotifyModalClosed(m widget.ModalWidget)
 	}); ok {
-		h.parent.post(func() { n.NotifyModalClosed(hm.dlg) })
+		h.parent.post(func() { n.NotifyModalClosed(dlg) })
 	}
 }
 
@@ -479,6 +576,7 @@ func (h *dialogHost) teardown(hm *hostedModal) {
 // окна): движки останавливаются, окна ОС закрываются.
 func (h *dialogHost) teardownAll() {
 	h.mu.Lock()
+	h.down = true // показанный позже диалог своего окна не получит (ShowModal, prepare)
 	stack := append([]*hostedModal(nil), h.stack...)
 	h.mu.Unlock()
 	for i := len(stack) - 1; i >= 0; i-- {

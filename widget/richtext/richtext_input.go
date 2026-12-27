@@ -236,8 +236,12 @@ func (t *RichText) OnMouseButton(e base.MouseEvent) bool {
 		t.setSelLocked(lo, hi)
 		t.dragging = false
 	case n >= 3:
-		pi := t.doc.paraOf(off)
-		t.setSelLocked(t.doc.paraStart[pi], t.doc.paraEnd(pi))
+		// В пустом документе абзацев нет вовсе — выделять нечего.
+		if pi := t.doc.paraOf(off); pi < len(t.doc.paraStart) {
+			t.setSelLocked(t.doc.paraStart[pi], t.doc.paraEnd(pi))
+		} else {
+			t.setSelLocked(0, 0)
+		}
 		t.dragging = false
 	default:
 		if e.Mod&base.ModShift != 0 {

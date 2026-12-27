@@ -87,7 +87,7 @@ func (tv *TreeView) MoveNode(dragged, target *TreeViewItem, pos DropPosition) bo
 	}
 
 	tv.mu.Lock()
-	tv.dirty = true // состав видимых строк изменился
+	tv.dirty, tv.goneValid = true, false // состав видимых строк изменился
 	tv.mu.Unlock()
 	tv.markFullDirty()
 	return true
@@ -96,7 +96,12 @@ func (tv *TreeView) MoveNode(dragged, target *TreeViewItem, pos DropPosition) bo
 // detach вынимает узел из его нынешнего места.
 func (tv *TreeView) detach(item *TreeViewItem) {
 	if p := item.parent; p != nil {
-		p.RemoveChild(item)
+		for i, c := range p.Children {
+			if c == item {
+				p.removeChildAt(i, false) // перенос: выделение остаётся на узле
+				break
+			}
+		}
 		return
 	}
 	for i, r := range tv.roots {
@@ -139,6 +144,9 @@ func (tv *TreeView) insertNear(item, target *TreeViewItem, after bool) {
 		idx = len(tv.roots)
 	}
 	item.parent = nil
+	// Узел стал корневым: прежняя глубина (он мог лежать в ветке) сдвигала бы
+	// его строку вправо, как будто он всё ещё вложен.
+	item.updateDepthRecursive(0)
 	tv.roots = append(tv.roots, nil)
 	copy(tv.roots[idx+1:], tv.roots[idx:])
 	tv.roots[idx] = item
@@ -215,6 +223,17 @@ func (tv *TreeView) canDropLocked(dragged, target *TreeViewItem, pos DropPositio
 		return false
 	}
 	return !isDescendant(target, dragged)
+}
+
+// cancelNodeDrag бросает начатый перенос без перестановки; сообщает, шёл ли он
+// (нажатие, не ставшее перетаскиванием, переносом не считается).
+func (tv *TreeView) cancelNodeDrag() bool {
+	dragging := tv.dragging
+	tv.dragItem, tv.dropTarget, tv.dragging, tv.dropIdx = nil, nil, false, -1
+	if dragging {
+		tv.markFullDirty() // полоса места вставки гаснет
+	}
+	return dragging
 }
 
 // finishNodeDrag завершает перенос; сообщает, был ли он.
