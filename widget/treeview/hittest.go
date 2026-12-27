@@ -25,6 +25,12 @@ func (tv *TreeView) IndexAtY(y int) int {
 }
 
 func (tv *TreeView) itemAndIndexAtY(y int) (*TreeViewItem, int) {
+	item, idx := tv.itemAndIndexAtYLocked(y)
+	tv.fireSelPending() // пересборка списка могла убрать из выделения ушедшие узлы
+	return item, idx
+}
+
+func (tv *TreeView) itemAndIndexAtYLocked(y int) (*TreeViewItem, int) {
 	tv.mu.Lock()
 	defer tv.mu.Unlock()
 

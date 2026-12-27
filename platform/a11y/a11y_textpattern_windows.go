@@ -107,9 +107,12 @@ func uiaSupportsText(e *uiaElement) bool {
 	return ok
 }
 
-// outSimple отдаёт IRawElementProviderSimple элемента наружу (с AddRef).
+// outSimple отдаёт IRawElementProviderSimple элемента наружу (с AddRef); ноль
+// — элемент уже снят с регистрации.
 func (e *uiaElement) outSimple() uintptr {
-	e.refs.Add(1)
+	if _, ok := e.tryAddRef(); !ok {
+		return 0
+	}
 	return e.simplePtr()
 }
 
@@ -118,20 +121,22 @@ func (e *uiaElement) outSimple() uintptr {
 // uiaTextRange — COM-объект диапазона. Первое слово — указатель на vtable,
 // АДРЕС этого поля и есть COM-указатель (как у uiaElement).
 //
-// ВРЕМЯ ЖИЗНИ И ОСВОБОЖДЕНИЕ. Элементы дерева живут вместе с мостом и по
-// Release не освобождаются: их немного, и они переиспользуются. Диапазонов же
+// ВРЕМЯ ЖИЗНИ И ОСВОБОЖДЕНИЕ. У диапазона собственной ссылки моста нет:
+// единственная ссылка, с которой он рождается, уходит клиенту. Диапазонов
 // скринридер создаёт тысячи (на каждый шаг чтения — несколько), так что
 // «живут до закрытия окна» означало бы утечку, растущую с каждой прочитанной
-// строкой. Поэтому здесь Release до нуля НАСТОЯЩИЙ: объект снимается с
-// регистрации (uiaRanges), и сборщик мусора его забирает.
+// строкой. Поэтому Release до нуля снимает объект с регистрации (uiaRanges),
+// и сборщик мусора его забирает. Инвариант тот же, что у элемента:
+//
+//	диапазон записан в uiaRanges ⇔ refs > 0.
 //
 // Почему это безопасно:
 //
-//  1. COM-указатель, который держит клиент, — просто число. Ни один метод не
-//     разыменовывает this: он идёт в карту uiaRanges и работает с найденным
-//     Go-объектом. Освобождённый и снятый с регистрации объект карта не найдёт
-//     — вызов на «висячем» указателе (ошибка клиента) закончится E_FAIL, а не
-//     чтением чужой памяти.
+//  1. Свой код this не разыменовывает: метод идёт в карту uiaRanges и
+//     работает с найденным Go-объектом. Но ДО нашего кода this разыменовывает
+//     сама UIA (this->vtbl), и вызов по указателю на собранную память роняет
+//     процесс. Поэтому с регистрации диапазон снимает только последний
+//     Release — и никогда мост: снятие моста (Stop) диапазоны не трогает.
 //  2. Пока объект зарегистрирован, карта держит на него Go-ссылку, и память
 //     не соберут. Вызов, который УЖЕ идёт (метод взял указатель из карты и
 //     работает), тоже держит ссылку на Go-стеке — Release из другого потока
@@ -141,16 +146,18 @@ func (e *uiaElement) outSimple() uintptr {
 //     соблюдающий правила COM, держит свою ссылку и сам до нуля не доведёт;
 //     гонка «последний Release против чужого AddRef» возможна лишь у
 //     клиента, который нарушает контракт.
-//  4. Элементы не освобождаются, поэтому ссылка на элемент внутри диапазона
-//     (elem) всегда годна; AddRef на элемент для неё не нужен.
-//  5. Последний оставшийся риск — повторное использование адреса: после
-//     сборки объекта новый диапазон может получить тот же адрес, и «висячий»
-//     указатель клиента попадёт на него. Это нарушение контракта COM клиентом
-//     (вызов после последнего Release) и к порче памяти не ведёт — только к
-//     тому, что вызов обслужит чужой диапазон.
+//  4. Ссылка на элемент внутри диапазона (elem) — ссылка Go: память элемента
+//     жива, пока жив диапазон, даже если сам элемент с регистрации снят. COM-
+//     ссылки на элемент диапазон не держит; наружу элемент уходит через
+//     outSimple, который снятый с регистрации не отдаёт.
+//  5. Вызов после последнего Release — нарушение контракта COM клиентом; от
+//     него не защищает ничто (адрес к тому времени может быть чей угодно).
 //
-// Если клиент не отпустил диапазоны, а окно закрыто, мост снимает их при
-// остановке (uiaForgetRangesOf): иначе они жили бы до конца процесса.
+// Если клиент не отпустил диапазоны, а окно закрыто, они остаются до его
+// Release — как осиротевшие элементы (см. uiaElement). Моста, окна и движка
+// такой диапазон не держит: его элемент от моста отвязан, а сам остаток —
+// 48 байт, одна запись в uiaRanges и элемент (96 байт). Методы диапазона снятого моста
+// отвечают UIA_E_ELEMENTNOTAVAILABLE.
 type uiaTextRange struct {
 	vt uintptr // указатель на vtable — первое слово COM-объекта
 
@@ -211,19 +218,6 @@ func (tr *uiaTextRange) tryAddRef() (int32, bool) {
 			return n + 1, true
 		}
 	}
-}
-
-// uiaForgetRangesOf снимает с регистрации все диапазоны моста — при его
-// остановке, когда окно закрыто, а клиент свои ссылки так и не отпустил.
-func uiaForgetRangesOf(b *uiaBridge) {
-	uiaRangeMu.Lock()
-	for k, tr := range uiaRanges {
-		if tr.elem != nil && tr.elem.b == b {
-			delete(uiaRanges, k)
-			tr.refs.Store(0)
-		}
-	}
-	uiaRangeMu.Unlock()
 }
 
 // get/set — доступ к позициям под замком диапазона.
@@ -531,6 +525,9 @@ func uiaRangeClone(this uintptr, out *uintptr) uintptr {
 	if tr == nil {
 		return win32.EFail
 	}
+	if tr.elem.live() == nil {
+		return uiaEElementNotAvailable // мост снят: новых диапазонов не заводим
+	}
 	*out = tr.elem.newTextRange(tr.get()).ptr()
 	return win32.SOK
 }
@@ -681,7 +678,11 @@ func uiaRangeGetBoundingRectangles(this uintptr, out *uintptr) uintptr {
 	if tr == nil {
 		return win32.EFail
 	}
-	rc := tr.elem.b.boundsOf(tr.elem.id)
+	b := tr.elem.live()
+	if b == nil {
+		return uiaEElementNotAvailable
+	}
+	rc := b.boundsOf(tr.elem.id)
 	sa := safeArrayOfDoubles([]float64{rc.left, rc.top, rc.width, rc.height})
 	if sa == 0 {
 		return win32.EFail
@@ -700,6 +701,9 @@ func uiaRangeGetEnclosingElement(this uintptr, out *uintptr) uintptr {
 	tr := uiaLookupRange(this)
 	if tr == nil {
 		return win32.EFail
+	}
+	if tr.elem.live() == nil {
+		return uiaEElementNotAvailable // элемент снятого моста наружу не уходит
 	}
 	*out = tr.elem.outSimple()
 	return win32.SOK
@@ -811,7 +815,11 @@ func uiaSelectRange(e *uiaElement, tp base.AccessTextProvider, r a11yRange) uint
 	if !canSel && !canCaret {
 		return win32.ENotImpl
 	}
-	e.b.host.PostToEngine(func() {
+	b := e.live()
+	if b == nil {
+		return uiaEElementNotAvailable // мост снят: в движок окна не ходим
+	}
+	b.host.PostToEngine(func() {
 		switch {
 		case canSel:
 			sel.AccessSetSelection(r.Start, r.End)
@@ -821,7 +829,7 @@ func uiaSelectRange(e *uiaElement, tp base.AccessTextProvider, r a11yRange) uint
 			caret.AccessSetCaret(r.End)
 		}
 	})
-	e.b.markDirty() // каретка переехала — пора поднять события
+	b.markDirty() // каретка переехала — пора поднять события
 	return win32.SOK
 }
 
@@ -934,15 +942,12 @@ func (b *uiaBridge) emitTextEvents() {
 		return // фокус только что пришёл сюда: его объявит событие фокуса
 	}
 	textCh, selCh := a11yTextDiff(*prev, cur)
-	if procUiaRaiseAutomationEvent.Find() != nil {
-		return
-	}
 	if textCh {
-		procUiaRaiseAutomationEvent.Call(f.simplePtr(), uiaEventTextChanged)
+		b.raise(f, func(p uintptr) { uiaRaiseEvent(p, uiaEventTextChanged) })
 	}
 	if selCh || textCh {
 		// Набор текста двигает каретку, и клиент ждёт события в обоих случаях.
-		procUiaRaiseAutomationEvent.Call(f.simplePtr(), uiaEventTextSelectionChanged)
+		b.raise(f, func(p uintptr) { uiaRaiseEvent(p, uiaEventTextSelectionChanged) })
 	}
 }
 

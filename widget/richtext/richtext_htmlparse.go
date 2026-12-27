@@ -23,6 +23,7 @@ package richtext
 // разобрать» должен вернуть тот же шрифт.
 
 import (
+	"bytes"
 	"html"
 	"image/color"
 	"math"
@@ -89,10 +90,13 @@ type rhFrame struct {
 	before, after int
 }
 
-// rhPiece — кусок текста абзаца с одним оформлением.
+// rhPiece — кусок текста абзаца с одним оформлением. Буфер — bytes.Buffer, а
+// не strings.Builder: хвостовой пробел перед <br> отрезается (Truncate), а
+// Builder умеет только начать заново — и абзац из N строк через <br>
+// переписывался целиком на каждой из них.
 type rhPiece struct {
 	style RichRun
-	sb    strings.Builder
+	sb    bytes.Buffer
 }
 
 // rhPara — абзац в разработке.
@@ -565,13 +569,13 @@ func rhTrimParaSpace(c *rhPara) {
 		return
 	}
 	for i := len(c.pieces) - 1; i >= 0; i-- {
-		s := c.pieces[i].sb.String()
-		if s == "" {
+		sb := &c.pieces[i].sb
+		n := sb.Len()
+		if n == 0 {
 			continue
 		}
-		if strings.HasSuffix(s, " ") {
-			c.pieces[i].sb.Reset()
-			c.pieces[i].sb.WriteString(s[:len(s)-1])
+		if sb.Bytes()[n-1] == ' ' {
+			sb.Truncate(n - 1)
 		}
 		return
 	}

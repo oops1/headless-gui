@@ -240,6 +240,36 @@ func uiaFocusable(info base.AccessInfo) bool {
 // (&e.simpleVT — IRawElementProviderSimple и т.д.). Паттерны Invoke и Toggle
 // живут в том же объекте: держать их отдельными COM-объектами незачем — время
 // жизни то же, а счётчик ссылок общий (так делает и стандартный UIA-провайдер).
+//
+// ВРЕМЯ ЖИЗНИ — ПО СЧЁТЧИКУ ССЫЛОК. Память элемента принадлежит Go, а
+// COM-указатель у UIA — просто число: сборщик мусора о нём не знает. Память
+// жива, пока элемент записан в uiaObjects; снятый с регистрации он — мусор,
+// и адрес может достаться другому объекту. UIA же зовёт методы, разыменовывая
+// указатель сама (this->vtbl), ещё до нашего кода: вызов по указателю на
+// собранную память роняет процесс без трассировки Go. Отсюда инвариант:
+//
+//	элемент записан в uiaObjects ⇔ refs > 0.
+//
+// Ссылки двух видов. Одна — собственная ссылка моста: с ней элемент рождается
+// (refs = 1) и лежит в карте моста b.elems. Остальные — внешние: каждый
+// указатель, отданный UIA или клиенту (out-параметр, QueryInterface, AddRef).
+// Пока мост жив, его ссылка не даёт счётчику дойти до нуля: элементы
+// переиспользуются и живут до закрытия окна. Stop отпускает ссылку моста
+// (orphan): элемент без внешних ссылок снимается с регистрации тут же, с
+// внешними — остаётся «осиротевшим» и снимается в Release, когда клиент
+// отпустит последнюю. Отключение провайдеров (UiaDisconnectProvider) это
+// ускоряет, но корректность на него не опирается: UIA отпускает ссылки не
+// сразу, а клиент может получить их и после отключения.
+//
+// Осиротевший элемент от моста отвязан (b == nil): не держит ни мост, ни
+// окно, ни движок, ни дерево виджетов — только себя: 96 байт и девять записей
+// в uiaObjects, по замеру около 340 байт кучи. На методы отвечает
+// UIA_E_ELEMENTNOTAVAILABLE. Клиент, так и не отпустивший ссылку, оставляет
+// этот остаток до конца процесса — цена того, что процесс не падает.
+//
+// Счётчик не воскресает: с нуля его не поднимает ни AddRef, ни выдача
+// наружу (tryAddRef). Иначе элемент, снятый с регистрации, получил бы ссылку,
+// за которой нет памяти.
 type uiaElement struct {
 	simpleVT   uintptr
 	fragmentVT uintptr
@@ -251,24 +281,109 @@ type uiaElement struct {
 	selItemVT  uintptr
 	expandVT   uintptr
 
-	// refs — счётчик ссылок COM. Атомарный: AddRef/Release приходят из
-	// потоков UIA, а не только из UI-потока окна.
+	// refs — счётчик ссылок COM: собственная ссылка моста (пока dead == false)
+	// плюс внешние. Атомарный: AddRef/Release приходят из потоков UIA, а не
+	// только из UI-потока окна. Ноль — элемент снят с регистрации.
 	refs atomic.Int32
-	b    *uiaBridge
-	id   int32
+	// dead — мост отпустил свою ссылку (orphan): счётчик теперь только внешний,
+	// и Release вправе довести его до нуля.
+	dead atomic.Bool
+	// b — мост элемента; nil у осиротевшего. Атомарный: orphan обнуляет его,
+	// пока потоки UIA зовут методы.
+	b  atomic.Pointer[uiaBridge]
+	id int32
+}
+
+// live — мост, если элемент ещё обслуживается; nil — элемент осиротел или его
+// мост снят (Stop). С nil ни в мост, ни в движок закрываемого окна не ходят.
+func (e *uiaElement) live() *uiaBridge {
+	if e == nil {
+		return nil
+	}
+	b := e.b.Load()
+	if b == nil || b.stopped.Load() {
+		return nil
+	}
+	return b
+}
+
+// tryAddRef берёт ссылку, если элемент ещё зарегистрирован (refs > 0); с нуля
+// счётчик не поднимается — см. «Время жизни» у uiaElement.
+func (e *uiaElement) tryAddRef() (int32, bool) {
+	for {
+		n := e.refs.Load()
+		if n <= 0 {
+			return 0, false
+		}
+		if e.refs.CompareAndSwap(n, n+1) {
+			return n + 1, true
+		}
+	}
+}
+
+// unref отпускает одну ссылку и с последней снимает элемент с регистрации.
+// Возвращает оставшееся число ссылок.
+//
+// Пока мост жив (dead == false), счётчик не опускается ниже его собственной
+// ссылки: лишний Release клиента (ошибка в нём) не должен снять с регистрации
+// элемент, который мост ещё раздаёт.
+func (e *uiaElement) unref() int32 {
+	for {
+		n := e.refs.Load()
+		if n <= 0 {
+			return 0
+		}
+		if n == 1 && !e.dead.Load() {
+			return 1 // под нами только ссылка моста
+		}
+		if e.refs.CompareAndSwap(n, n-1) {
+			if n == 1 {
+				e.forget()
+			}
+			return n - 1
+		}
+	}
+}
+
+// orphan отпускает ссылку моста — при его снятии. Элемент без внешних ссылок
+// снимается с регистрации сразу, с внешними — остаётся до последнего Release,
+// отвязанный от моста. dead ставится раньше, чем отпускается ссылка: Release,
+// пришедший между ними, либо ещё видит ссылку моста под собой, либо уже
+// вправе снять последнюю.
+func (e *uiaElement) orphan() {
+	if e.dead.Swap(true) {
+		return
+	}
+	e.b.Store(nil)
+	e.unref()
 }
 
 // outFragment/outRoot отдают интерфейс наружу по правилам COM: каждый
 // указатель, попавший в out-параметр, обязан быть учтён AddRef'ом — иначе
-// клиент освободит объект, которым мы продолжаем пользоваться.
+// клиент освободит объект, которым мы продолжаем пользоваться. Ноль — элемент
+// уже снят с регистрации (мост снят между поиском элемента и выдачей):
+// наружу он не уходит.
 func (e *uiaElement) outFragment() uintptr {
-	e.refs.Add(1)
+	if _, ok := e.tryAddRef(); !ok {
+		return 0
+	}
 	return e.fragmentPtr()
 }
 
 func (e *uiaElement) outRoot() uintptr {
-	e.refs.Add(1)
+	if _, ok := e.tryAddRef(); !ok {
+		return 0
+	}
 	return e.rootPtr()
+}
+
+// outPattern отдаёт наружу указатель ptr одного из интерфейсов элемента (с
+// AddRef); ноль — элемент уже снят с регистрации.
+func (e *uiaElement) outPattern(ptr uintptr) uintptr {
+	if _, ok := e.tryAddRef(); !ok {
+		return 0
+	}
+	return ptr
 }
 
 var (
@@ -284,11 +399,47 @@ func uiaLookup(this uintptr) *uiaElement {
 	return e
 }
 
+// uiaLive находит элемент по COM-указателю вместе с мостом, который его
+// обслуживает. Чужой указатель — E_FAIL; элемент осиротел или его мост снят —
+// UIA_E_ELEMENTNOTAVAILABLE: так отвечает каждый метод, которому нужен мост
+// или движок.
+func uiaLive(this uintptr) (*uiaElement, *uiaBridge, uintptr) {
+	e := uiaLookup(this)
+	if e == nil {
+		return nil, nil, win32.EFail
+	}
+	b := e.live()
+	if b == nil {
+		return nil, nil, uiaEElementNotAvailable
+	}
+	return e, b, win32.SOK
+}
+
+// uiaAttached — как uiaLive, но мост годится и снятый, пока элемент от него не
+// отвязан (orphan). Так отвечают методы, которыми UIA опознаёт элемент во
+// время отключения: UiaDisconnectProvider сам спрашивает у провайдера
+// RuntimeId, свойства, соседей и корень фрагмента, и с ответом
+// UIA_E_ELEMENTNOTAVAILABLE на них отключение не происходило — клиент не
+// узнавал, что элементы закрытого окна недействительны. Отвечают они из
+// последнего снимка (current у снятого моста его и отдаёт), в движок не ходят.
+func uiaAttached(this uintptr) (*uiaElement, *uiaBridge, uintptr) {
+	e := uiaLookup(this)
+	if e == nil {
+		return nil, nil, win32.EFail
+	}
+	b := e.b.Load()
+	if b == nil {
+		return nil, nil, uiaEElementNotAvailable
+	}
+	return e, b, win32.SOK
+}
+
 // newUIAElement создаёт COM-объект элемента и регистрирует его указатели.
-// Объект живёт до закрытия окна: держать его в карте дешевле, чем городить
-// освобождение по счётчику ссылок из чужого потока.
+// Счётчик начинается с единицы — это ссылка моста: с ней элемент живёт до
+// закрытия окна, а дальше — пока его держит клиент (см. uiaElement).
 func newUIAElement(b *uiaBridge, id int32) *uiaElement {
-	e := &uiaElement{b: b, id: id}
+	e := &uiaElement{id: id}
+	e.b.Store(b)
 	e.refs.Store(1)
 	e.simpleVT = uiaSimpleVTable()
 	e.fragmentVT = uiaFragmentVTable()
@@ -313,7 +464,8 @@ func newUIAElement(b *uiaBridge, id int32) *uiaElement {
 	return e
 }
 
-// forget снимает регистрацию COM-указателей элемента.
+// forget снимает регистрацию COM-указателей элемента: с этого места его память
+// — мусор для сборщика. Зовётся только с нулевым счётчиком (unref).
 func (e *uiaElement) forget() {
 	uiaObjMu.Lock()
 	delete(uiaObjects, uintptr(unsafe.Pointer(&e.simpleVT)))
@@ -339,15 +491,20 @@ func (e *uiaElement) selItemPtr() uintptr  { return uintptr(unsafe.Pointer(&e.se
 func (e *uiaElement) expandPtr() uintptr   { return uintptr(unsafe.Pointer(&e.expandVT)) }
 
 // isRoot — корень фрагмента (окно): у него живёт FragmentRoot и хост-провайдер.
-func (e *uiaElement) isRoot() bool { return e.id == e.b.rootID() }
+func (e *uiaElement) isRoot() bool {
+	b := e.b.Load()
+	return b != nil && e.id == b.rootID()
+}
 
 // node возвращает узел снимка, которому соответствует элемент (nil — узел
-// исчез из дерева после перестройки UI, а COM-объект клиент ещё держит).
+// исчез из дерева после перестройки UI, а COM-объект клиент ещё держит, либо
+// мост элемента снят: виджеты закрываемого окна уже не спрашивают).
 func (e *uiaElement) node() *a11yNode {
-	if e == nil || e.b == nil {
+	b := e.live()
+	if b == nil {
 		return nil
 	}
-	return e.b.current().node(e.id)
+	return b.current().node(e.id)
 }
 
 // role — роль узла элемента (RoleUnknown, если узла уже нет).
@@ -555,26 +712,32 @@ func uiaQueryInterface(this uintptr, riid *win32.GUID, ppv *uintptr) uintptr {
 		uiaLog("QI(%d, %s) → E_NOINTERFACE", e.id, riid)
 		return win32.ENoInterface
 	}
-	e.refs.Add(1)
+	if _, ok := e.tryAddRef(); !ok {
+		*ppv = 0 // снят с регистрации, пока шёл вызов: ссылку взять не на что
+		return win32.ENoInterface
+	}
 	return win32.SOK
 }
 
+// uiaAddRef — у зарегистрированного элемента, в том числе осиротевшего. Снятый
+// с регистрации (счётчик дошёл до нуля) AddRef не воскрешает.
 func uiaAddRef(this uintptr) uintptr {
 	if e := uiaLookup(this); e != nil {
-		return uintptr(e.refs.Add(1))
+		if n, ok := e.tryAddRef(); ok {
+			return uintptr(n)
+		}
+		return 0
 	}
 	return 1
 }
 
-// uiaRelease уменьшает счётчик. Память не освобождаем: элементы живут вместе с
-// мостом (см. newUIAElement) — иначе пришлось бы синхронизировать удаление с
-// возможными вызовами из потоков UIA.
+// uiaRelease отпускает внешнюю ссылку. У осиротевшего элемента последний
+// Release снимает его с регистрации — см. «Время жизни» у uiaElement. Вызов,
+// идущий в эту минуту по тому же указателю, держит элемент Go-ссылкой на
+// своём стеке и доработает.
 func uiaRelease(this uintptr) uintptr {
 	if e := uiaLookup(this); e != nil {
-		if n := e.refs.Add(-1); n >= 0 {
-			return uintptr(n)
-		}
-		e.refs.Store(0)
+		return uintptr(e.unref())
 	}
 	return 0
 }
@@ -599,42 +762,36 @@ func uiaGetPatternProvider(this uintptr, patternID int32, out *uintptr) uintptr 
 		return win32.EInvalidArg
 	}
 	*out = 0
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, _, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
 	info := e.info()
 	role := info.Role
 	switch patternID {
 	case uiaPatternInvoke:
 		if uiaSupportsInvoke(info) {
-			e.refs.Add(1)
-			*out = e.invokePtr()
+			*out = e.outPattern(e.invokePtr())
 		}
 	case uiaPatternToggle:
 		if uiaSupportsToggle(info) {
-			e.refs.Add(1)
-			*out = e.togglePtr()
+			*out = e.outPattern(e.togglePtr())
 		}
 	case uiaPatternSelectionItem:
 		if uiaSupportsSelectionItem(info) {
-			e.refs.Add(1)
-			*out = e.selItemPtr()
+			*out = e.outPattern(e.selItemPtr())
 		}
 	case uiaPatternExpandCollapse:
 		if uiaSupportsExpandCollapse(info) {
-			e.refs.Add(1)
-			*out = e.expandPtr()
+			*out = e.outPattern(e.expandPtr())
 		}
 	case uiaPatternValue:
 		if uiaSupportsValue(role) {
-			e.refs.Add(1)
-			*out = e.valuePtr()
+			*out = e.outPattern(e.valuePtr())
 		}
 	case uiaPatternText:
 		if uiaSupportsText(e) {
-			e.refs.Add(1)
-			*out = e.textPtr()
+			*out = e.outPattern(e.textPtr())
 		}
 	}
 	uiaLog("Pattern(%d, %d, role=%s) → %#x", e.id, patternID, role, *out)
@@ -646,11 +803,11 @@ func uiaGetPropertyValue(this uintptr, propID int32, out *comVariant) uintptr {
 		return win32.EInvalidArg
 	}
 	out.setEmpty()
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, b, hr := uiaAttached(this)
+	if hr != win32.SOK {
+		return hr
 	}
-	e.b.fillProperty(e.id, propID, out)
+	b.fillProperty(e.id, propID, out)
 	uiaLog("Property(%d, %d) → vt=%d", e.id, propID, out.vt)
 	return win32.SOK
 }
@@ -663,14 +820,18 @@ func uiaGetHostProvider(this uintptr, out *uintptr) uintptr {
 	}
 	*out = 0
 	e := uiaLookup(this)
-	if e == nil || !e.isRoot() {
-		return win32.SOK
+	var b *uiaBridge
+	if e != nil {
+		b = e.b.Load()
+	}
+	if b == nil || !e.isRoot() {
+		return win32.SOK // не корень или мост снят: провайдера окна нет
 	}
 	// Хост-провайдер должен быть ОДНИМ И ТЕМ ЖЕ объектом при каждом запросе:
 	// UIA сверяет элементы по идентичности COM-объекта, и новый экземпляр на
 	// каждый вызов она принимает за новый элемент окна. Отдаём кэшированный —
 	// с обязательным AddRef, потому что владение переходит клиенту.
-	*out = e.b.hostProvider()
+	*out = b.hostProvider()
 	uiaLog("HostProvider(%d) → %#x", e.id, *out)
 	return win32.SOK
 }
@@ -682,11 +843,11 @@ func uiaNavigate(this uintptr, direction int32, out *uintptr) uintptr {
 		return win32.EInvalidArg
 	}
 	*out = 0
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, b, hr := uiaAttached(this)
+	if hr != win32.SOK {
+		return hr
 	}
-	target := e.b.navigate(e.id, direction)
+	target := b.navigate(e.id, direction)
 	if target != nil {
 		*out = target.outFragment()
 	}
@@ -708,9 +869,9 @@ func uiaGetRuntimeID(this uintptr, out *uintptr) uintptr {
 		return win32.EInvalidArg
 	}
 	*out = 0
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, _, hr := uiaAttached(this)
+	if hr != win32.SOK {
+		return hr
 	}
 	*out = safeArrayOfInts([]int32{uiaAppendRuntimeID, e.id})
 	uiaLog("RuntimeId(%d) → [%d %d] sa=%#x", e.id, uiaAppendRuntimeID, e.id, *out)
@@ -727,11 +888,11 @@ func uiaGetBoundingRectangle(this uintptr, out *uiaRect) uintptr {
 		return win32.EInvalidArg
 	}
 	*out = uiaRect{}
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, b, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
-	*out = e.b.boundsOf(e.id)
+	*out = b.boundsOf(e.id)
 	return win32.SOK
 }
 
@@ -750,10 +911,13 @@ func uiaGetEmbeddedFragmentRoots(this uintptr, out *uintptr) uintptr {
 // ошибку: клиенты UIA плохо переносят HRESULT из SetFocus — «Экранный диктор»
 // после него считает провайдер сломанным и перестаёт ходить по дереву. Причину
 // видно в журнале (HEADLESS_GUI_UIA_LOG).
+//
+// Элемент снятого моста — другое дело: UIA_E_ELEMENTNOTAVAILABLE, и в движок
+// закрываемого окна вызов не идёт.
 func uiaSetFocus(this uintptr) uintptr {
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, b, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
 	node := e.node()
 	if node == nil {
@@ -762,11 +926,11 @@ func uiaSetFocus(this uintptr) uintptr {
 	}
 	// Узел из AccessChildren получает фокус сам (AccessActionHandler владельца),
 	// а не его владелец целиком.
-	if !accessibilityNodeAction(e.b.host, node, base.AccessFocus) {
+	if !accessibilityNodeAction(b.host, node, base.AccessFocus) {
 		uiaLog("SetFocus(%d) → отказ (виджет не принимает фокус)", e.id)
 		return win32.SOK
 	}
-	e.b.markDirty() // фокус переехал — снимок устарел
+	b.markDirty() // фокус переехал — снимок устарел
 	uiaLog("SetFocus(%d) → ок", e.id)
 	return win32.SOK
 }
@@ -776,11 +940,11 @@ func uiaGetFragmentRoot(this uintptr, out *uintptr) uintptr {
 		return win32.EInvalidArg
 	}
 	*out = 0
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, b, hr := uiaAttached(this)
+	if hr != win32.SOK {
+		return hr
 	}
-	root := e.b.element(e.b.rootID())
+	root := b.element(b.rootID())
 	if root != nil {
 		*out = root.outRoot()
 	}
@@ -801,15 +965,15 @@ func uiaElementProviderFromPoint(this uintptr, _, _ uintptr, out *uintptr) uintp
 		return win32.EInvalidArg
 	}
 	*out = 0
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	_, b, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
 	x, y, ok := cursorScreenPoint()
 	if !ok {
 		return win32.SOK
 	}
-	if hit := e.b.hitTestScreen(x, y); hit != nil {
+	if hit := b.hitTestScreen(x, y); hit != nil {
 		*out = hit.outFragment()
 	}
 	return win32.SOK
@@ -820,11 +984,11 @@ func uiaGetFocus(this uintptr, out *uintptr) uintptr {
 		return win32.EInvalidArg
 	}
 	*out = 0
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, b, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
-	f := e.b.focusElement()
+	f := b.focusElement()
 	if f != nil {
 		*out = f.outFragment()
 	}
@@ -843,17 +1007,20 @@ func uiaGetFocus(this uintptr, out *uintptr) uintptr {
 // без состояния, Toggle — переключение, после которого клиент перечитает
 // ToggleState. Узел из AccessChildren получает действие от владельца
 // (base.AccessActionHandler), а не кликом в центр владельца.
+//
+// Элемент снятого моста отвечает UIA_E_ELEMENTNOTAVAILABLE: действие в движок
+// закрываемого окна не уходит.
 func uiaDoNode(this uintptr, what string, kind base.AccessActionKind) uintptr {
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, b, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
 	node := e.node()
 	if node == nil {
 		uiaLog("%s(%d) → узла нет в снимке", what, e.id)
 		return uiaEElementNotAvailable
 	}
-	if !accessibilityNodeAction(e.b.host, node, kind) {
+	if !accessibilityNodeAction(b.host, node, kind) {
 		uiaLog("%s(%d) → отказ (виджет выключен, скрыт или без границ)", what, e.id)
 		return uiaEElementNotEnabled
 	}
@@ -861,7 +1028,7 @@ func uiaDoNode(this uintptr, what string, kind base.AccessActionKind) uintptr {
 	// помечаем снимок устаревшим, чтобы следующий пересбор поднял события.
 	// Штатный уведомитель UI сделал бы это и сам, но он подключается только
 	// вместе с циклом событий (ensureEventLoop).
-	e.b.markDirty()
+	b.markDirty()
 	uiaLog("%s(%d) → ок", what, e.id)
 	return win32.SOK
 }
@@ -893,9 +1060,9 @@ func uiaSelected(node *a11yNode) bool {
 // радиокнопок выбирает ровно одну, поэтому «добавить» значит выбрать; уже
 // выбранную трогать незачем.
 func uiaAddToSelection(this uintptr) uintptr {
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, _, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
 	node := e.node()
 	if node == nil {
@@ -911,9 +1078,9 @@ func uiaAddToSelection(this uintptr) uintptr {
 // Снять выбор с радиокнопки нельзя — он переходит только на другую; для
 // невыбранной это ничего не меняет.
 func uiaRemoveFromSelection(this uintptr) uintptr {
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, _, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
 	node := e.node()
 	if node == nil {
@@ -931,9 +1098,9 @@ func uiaGetIsSelected(this uintptr, out *int32) uintptr {
 		return win32.EInvalidArg
 	}
 	*out = 0
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, _, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
 	node := e.node()
 	if node == nil {
@@ -970,9 +1137,9 @@ func uiaGetExpandCollapseState(this uintptr, out *int32) uintptr {
 		return win32.EInvalidArg
 	}
 	*out = uiaExpandCollapsed
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, _, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
 	node := e.node()
 	if node == nil {
@@ -992,9 +1159,9 @@ func uiaGetToggleState(this uintptr, out *int32) uintptr {
 		return win32.EInvalidArg
 	}
 	*out = uiaToggleOff
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, _, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
 	node := e.node()
 	if node == nil {
@@ -1044,6 +1211,27 @@ type uiaBridge struct {
 	// Трогает только горутина цикла событий — замок не нужен.
 	textSeen   *a11yTextState
 	textSeenID int32
+
+	// stopped — мост снят (Stop): снимок семантики больше не пересобирается,
+	// новые элементы не заводятся (element), события не поднимаются (raise),
+	// методы провайдеров отвечают UIA_E_ELEMENTNOTAVAILABLE (uiaLive) — кроме
+	// тех, которыми UIA опознаёт элемент при отключении: пока элемент не
+	// отвязан (orphan), они отвечают из последнего снимка (uiaAttached).
+	stopped atomic.Bool
+	// evMu — барьер событий: каждое поднимается под RLock с проверкой stopped
+	// (raise), а Stop перед отключением провайдеров берёт и отпускает Lock —
+	// дожидается события, которое уже в пути; не дождавшись, ждёт его в своей
+	// горутине уже после отключения (см. eventBarrier). RLock держится на
+	// время вызова UIA и повторного отключения провайдера; на вызовах в движок
+	// не держится.
+	//
+	// События поднимает только горутина цикла событий, и не с потока окна:
+	// горутина Stop ждёт на Lock, а ожидающий Lock не пускает новые RLock —
+	// raise с потока окна встал бы за событием, которое само ждёт поток окна.
+	evMu sync.RWMutex
+	// stopWork — отключение провайдеров и отпускание элементов, ушедшие из
+	// Stop в свои горутины (см. Stop). Ждут его только тесты.
+	stopWork sync.WaitGroup
 
 	notifier uint64
 	stopCh   chan struct{}
@@ -1095,28 +1283,202 @@ func (b *uiaBridge) ensureEventLoop() {
 	})
 }
 
-// Stop снимает мост и отключает провайдеры от клиентов.
+// procUiaDisconnectProvider — UiaDisconnectProvider (Windows 8+): отключает от
+// клиентов один провайдер, не трогая остальные провайдеры процесса.
+var procUiaDisconnectProvider = uiaCore.NewProc("UiaDisconnectProvider")
+
+// Вызовы отключения провайдеров — переменными: тест проверяет выбор между
+// ними, не трогая настоящих клиентов доступности.
+var (
+	uiaDisconnectOne = func(provider uintptr) {
+		if procUiaDisconnectProvider.Find() == nil {
+			procUiaDisconnectProvider.Call(provider)
+		}
+	}
+	uiaDisconnectAll = func() { procUiaDisconnectAllProviders.Call() }
+)
+
+// uiaDisconnect отключает от клиентов провайдеры снятого моста. last — других
+// мостов в процессе не осталось: тогда отключается всё разом
+// (UiaDisconnectAllProviders), как при выходе из приложения. Иначе — только
+// свои элементы: UiaDisconnectAllProviders действует на весь процесс, и
+// закрытие одного окна из OpenWindow делало бы недействительными элементы
+// главного и остальных окон у экранного диктора и NVDA.
+func uiaDisconnect(providers []uintptr, last bool) {
+	if uiaCore.Load() != nil {
+		return
+	}
+	if last {
+		uiaDisconnectAll()
+		return
+	}
+	for _, p := range providers {
+		uiaDisconnectOne(p)
+	}
+}
+
+// uiaEventBarrierWait — сколько Stop ждёт событие, которое уже поднимается
+// (см. eventBarrier).
+// Переменная — ради теста, которому две секунды ждать незачем.
+var uiaEventBarrierWait = 2 * time.Second
+
+// eventBarrier дожидается события, которое поднимается в эту минуту: после
+// него новых нет — raise видит stopped. Ожидание ограничено, а на потоке окна
+// (wait == false, Stop последнего моста) его нет вовсе — одна попытка: UIA,
+// поднимая событие подписанному клиенту, ждёт поток окна, и Stop при живом
+// окне простаивал бы весь срок впустую. Память от исхода не страдает: на время
+// события элемент держит ссылка самого raise.
+//
+// false — барьер не состоялся: событие ещё в пути и дойдёт до UIA по уже
+// отключённому провайдеру. Взятую на таком провайдере ссылку UIA сама не
+// возвращает — элемент остался бы записанным до конца процесса. Поэтому raise,
+// увидев после события снятый мост, отключает провайдер ещё раз (ссылка
+// возвращается), а Stop до конца события элементы не отвязывает: отключению
+// нужен элемент, который ещё опознаётся (uiaAttached).
+func (b *uiaBridge) eventBarrier(wait bool) bool {
+	deadline := time.Now().Add(uiaEventBarrierWait)
+	for !b.evMu.TryLock() {
+		if !wait || time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+	b.evMu.Unlock() // пустая секция — это и есть барьер
+	return true
+}
+
+// raise поднимает событие UIA по элементу e вызовом fn — под барьером событий:
+// у снятого моста событие не поднимается. false — не поднято.
+//
+// На время вызова элемент держит своя ссылка. UIA, принимая событие, берёт
+// ссылку на провайдер, и случись в эту минуту Stop, она взяла бы её у
+// элемента, уже снятого с регистрации, — за такой ссылкой нет памяти.
+//
+// С потока окна не зовётся (см. evMu).
+func (b *uiaBridge) raise(e *uiaElement, fn func(provider uintptr)) bool {
+	if e == nil {
+		return false
+	}
+	b.evMu.RLock()
+	defer b.evMu.RUnlock()
+	if b.stopped.Load() {
+		return false
+	}
+	if _, ok := e.tryAddRef(); !ok {
+		return false
+	}
+	defer e.unref()
+	fn(e.simplePtr())
+	if b.stopped.Load() && uiaCore.Load() == nil {
+		// Stop обогнал событие: оно могло дойти до UIA после отключения
+		// провайдера (см. eventBarrier). Повторное отключение возвращает взятую
+		// событием ссылку; если Stop до своего отключения ещё не дошёл — оно
+		// лишнее, но безвредное. Элемент ещё не отвязан: Stop ждёт этот RLock.
+		uiaDisconnectOne(e.simplePtr())
+	}
+	return true
+}
+
+// Stop снимает мост и отключает его провайдеры от клиентов.
+//
+// Мост снят с возвратом из Stop: из реестра убран, снимок семантики больше не
+// пересобирается, новых элементов не заводит, событий не поднимает, а его
+// провайдеры на всё, чему нужен движок, отвечают UIA_E_ELEMENTNOTAVAILABLE.
+// Пока идёт отключение, уже заведённые элементы опознаются по последнему
+// снимку (uiaAttached) — в движок закрываемого окна мост больше не ходит
+// (на Win32 Stop зовут с потока окна, а ему замок кадра движка ждать нельзя).
+//
+// Дальше — отключение провайдеров и отпускание элементов. Если в процессе
+// остались другие мосты, оно идёт своей горутиной: UiaDisconnectProvider
+// зовётся на каждый элемент — 14–35 мкс без нагрузки, но около 0,9 мс, когда
+// клиент в это время опрашивает дерево (три тысячи элементов — почти три
+// секунды), а Stop зовут с потока окна при живом цикле сообщений (закрытие
+// окна из OpenWindow), и на это время замирали бы все окна процесса. Потоку
+// провайдеры не принадлежат (ProviderOptions_ServerSideProvider без
+// UseComThreading): UIA и сама зовёт их со своих потоков, и отключать их можно
+// с любого. Последний мост процесса отключает всё разом
+// (UiaDisconnectAllProviders — миллисекунда) и делает это на месте: за ним
+// обычно следует выход из приложения.
+//
+// Событие, которое уже поднимается, отключение дожидается (eventBarrier); на
+// потоке окна и по истечении срока — нет: тогда провайдеры отключаются сразу,
+// а отпускание элементов уходит в горутину, ждущую конца события, — в том
+// числе у последнего моста.
+//
+// Отключение ссылок не возвращает: UIA отпускает их позже (после
+// UiaDisconnectAllProviders у обойдённых клиентом элементов счётчик остаётся
+// прежним), а клиент, застигнутый посреди обхода, может получить ссылку и на
+// уже отключённый элемент. Поэтому память элементов Stop не отбирает: он
+// отпускает только ссылку моста (orphan), и каждый элемент живёт, пока его
+// держит клиент, — см. «Время жизни» у uiaElement. Отключение лишь торопит
+// клиентов отпустить своё.
 func (b *uiaBridge) Stop() {
 	b.stopOnce.Do(func() {
+		b.stopped.Store(true)
 		if b.stopCh != nil {
 			close(b.stopCh)
 		}
 		base.UnregisterUINotifier(b.notifier)
 		uiaBridgeMu.Lock()
-		delete(uiaBridges, b.hwnd)
+		if uiaBridges[b.hwnd] == b {
+			delete(uiaBridges, b.hwnd)
+		}
+		last := len(uiaBridges) == 0
 		uiaBridgeMu.Unlock()
 
-		b.mu.Lock()
+		// Карта элементов до конца отключения остаётся на месте: провайдер
+		// отключают зарегистрированным — UIA при этом обращается к нему самому
+		// (QueryInterface, Release). Здесь снимается только список указателей.
+		// Пополниться он не может: element с этого места ничего не заводит, а
+		// начатое раньше закончилось до замка.
+		b.mu.RLock()
+		providers := make([]uintptr, 0, len(b.elems))
 		for _, e := range b.elems {
-			e.forget()
+			providers = append(providers, e.simplePtr())
 		}
-		b.elems = map[int32]*uiaElement{}
-		b.mu.Unlock()
-		uiaForgetRangesOf(b) // диапазоны, которые клиент так и не отпустил
+		b.mu.RUnlock()
 
-		if uiaCore.Load() == nil {
-			procUiaDisconnectAllProviders.Call()
+		// Порядок «дождаться события → отключить → отпустить». Замок моста на
+		// время отключения не держится — провайдеры его берут.
+		release := func() {
+			b.mu.Lock()
+			elems := b.elems // вся карта, что бы в ней ни оказалось
+			b.elems = nil
+			b.mu.Unlock()
+			for _, e := range elems {
+				e.orphan()
+			}
 		}
+		finish := func(wait bool) {
+			passed := b.eventBarrier(wait)
+			uiaDisconnect(providers, last)
+			if passed {
+				release()
+				return
+			}
+			// Событие ещё в пути: отпускание элементов ждёт его в своей
+			// горутине — raise после события отключит свой провайдер ещё раз,
+			// а для этого элемент должен быть привязан (см. eventBarrier).
+			b.stopWork.Add(1)
+			go func() {
+				defer b.stopWork.Done()
+				b.evMu.Lock()
+				b.evMu.Unlock()
+				release()
+			}()
+		}
+		if last || len(providers) == 0 {
+			finish(false)
+			return
+		}
+		// Не последний мост — по одному и вне потока окна. Горутина трогает
+		// только своё (свои указатели, свою карту): мост, вставший за это время
+		// на тот же hwnd, ей не виден.
+		b.stopWork.Add(1)
+		go func() {
+			defer b.stopWork.Done()
+			finish(true)
+		}()
 	})
 }
 
@@ -1202,6 +1564,9 @@ func (b *uiaBridge) current() *a11yView {
 	b.mu.RLock()
 	v, stamp, dirty := b.view, b.stamp, b.dirty
 	b.mu.RUnlock()
+	if v != nil && b.stopped.Load() {
+		return v // мост снят: отвечаем последним снимком
+	}
 	if v == nil || (dirty && time.Since(stamp) >= a11yRefreshEvery) {
 		b.refresh(v == nil)
 		b.mu.RLock()
@@ -1212,6 +1577,12 @@ func (b *uiaBridge) current() *a11yView {
 }
 
 // element возвращает (создавая при необходимости) COM-объект элемента.
+//
+// У снятого моста (Stop) новых элементов не заводит — их некому было бы
+// отпустить, — а уже заведённые отдаёт, пока они в карте: ими UIA опознаёт
+// соседей во время отключения. Выданный клиенту в эту минуту элемент живёт по
+// счётчику ссылок до его Release. nil — элемента нет; вызывающие переносят
+// его как «соседа нет» (навигация, точка, фокус, корень фрагмента, события).
 func (b *uiaBridge) element(id int32) *uiaElement {
 	if id < 0 {
 		return nil
@@ -1226,6 +1597,11 @@ func (b *uiaBridge) element(id int32) *uiaElement {
 	defer b.mu.Unlock()
 	if e = b.elems[id]; e != nil {
 		return e
+	}
+	// Под замком: Stop снимает список элементов после stopped, и заведённое
+	// до этой проверки в него попадает.
+	if b.stopped.Load() {
+		return nil
 	}
 	e = newUIAElement(b, id)
 	if b.elems == nil {
@@ -1252,13 +1628,46 @@ func (b *uiaBridge) eventLoop() {
 			if !dirty || !uiaClientsListening() {
 				continue
 			}
-			b.emitChanges(b.refresh(true))
+			// Тик мог совпасть со Stop (select выбирает из готовых наугад):
+			// в движок закрываемого окна за снимком уже не ходим.
+			if b.stopped.Load() {
+				return
+			}
+			ch := b.refresh(true)
+			if b.stopped.Load() {
+				return
+			}
+			b.emitChanges(ch)
 			b.emitTextEvents()
 		}
 	}
 }
 
-// emitChanges поднимает события UIA по результатам диффа снимков.
+// Подъём событий UIA — переменными: тесты проверяют, что и когда поднимается,
+// не трогая настоящих клиентов доступности. Зовутся только из raise.
+var (
+	uiaRaiseEvent = func(provider uintptr, event int32) {
+		if procUiaRaiseAutomationEvent.Find() == nil {
+			procUiaRaiseAutomationEvent.Call(provider, uintptr(event))
+		}
+	}
+	uiaRaiseProperty = func(provider uintptr, prop int32, oldV, newV *comVariant) {
+		if procUiaRaisePropertyChanged.Find() == nil {
+			procUiaRaisePropertyChanged.Call(provider, uintptr(prop),
+				uintptr(unsafe.Pointer(oldV)), uintptr(unsafe.Pointer(newV)))
+		}
+	}
+	uiaRaiseStructure = func(provider uintptr, change int32, runtimeID []int32) {
+		if procUiaRaiseStructureChanged.Find() == nil {
+			procUiaRaiseStructureChanged.Call(provider, uintptr(change),
+				uintptr(unsafe.Pointer(&runtimeID[0])), uintptr(len(runtimeID)))
+		}
+	}
+)
+
+// emitChanges поднимает события UIA по результатам диффа снимков. Каждое
+// событие проходит барьер по отдельности (raise): Stop, пришедший посреди
+// пачки, обрывает её на ближайшем событии.
 func (b *uiaBridge) emitChanges(ch a11yChanges) {
 	b.mu.RLock()
 	curV, prevV := b.view, b.prev
@@ -1269,17 +1678,12 @@ func (b *uiaBridge) emitChanges(ch a11yChanges) {
 	if ch.Structural {
 		if root := b.element(curV.id(a11yRootID)); root != nil {
 			rid := []int32{uiaAppendRuntimeID, root.id}
-			if procUiaRaiseStructureChanged.Find() == nil {
-				procUiaRaiseStructureChanged.Call(root.simplePtr(), uiaStructureChangeInvalid,
-					uintptr(unsafe.Pointer(&rid[0])), uintptr(len(rid)))
-			}
+			b.raise(root, func(p uintptr) { uiaRaiseStructure(p, uiaStructureChangeInvalid, rid) })
 		}
 		return
 	}
 	if ch.FocusGained >= 0 {
-		if e := b.element(curV.id(ch.FocusGained)); e != nil {
-			procUiaRaiseAutomationEvent.Call(e.simplePtr(), uiaEventFocusChanged)
-		}
+		b.raise(b.element(curV.id(ch.FocusGained)), func(p uintptr) { uiaRaiseEvent(p, uiaEventFocusChanged) })
 	}
 	raiseProp := func(idx int32, prop int32, set func(v *comVariant, n *a11yNode)) {
 		node := curV.Snap.node(idx)
@@ -1294,8 +1698,7 @@ func (b *uiaBridge) emitChanges(ch a11yChanges) {
 			}
 		}
 		set(&newV, node)
-		procUiaRaisePropertyChanged.Call(e.simplePtr(), uintptr(prop),
-			uintptr(unsafe.Pointer(&oldV)), uintptr(unsafe.Pointer(&newV)))
+		b.raise(e, func(p uintptr) { uiaRaiseProperty(p, prop, &oldV, &newV) })
 		oldV.clear()
 		newV.clear()
 	}
@@ -1553,15 +1956,24 @@ func uiaHandleGetObject(hwnd, wparam, lparam uintptr) (uintptr, bool) {
 	uiaBridgeMu.RLock()
 	b := uiaBridges[hwnd]
 	uiaBridgeMu.RUnlock()
-	if b == nil {
-		return 0, false
+	if b == nil || b.stopped.Load() {
+		return 0, false // снятому мосту слежение уже не поднимать
 	}
 	b.ensureEventLoop() // клиент доступности пришёл — начинаем следить за UI
 	root := b.element(b.rootID())
 	if root == nil {
 		return 0, false
 	}
-	root.refs.Add(1) // UIA владеет отданным указателем и освободит его сама
+	// Корень держит наша ссылка — только на время вызова: мост могут снять,
+	// пока идёт запрос. Свою ссылку UiaReturnRawElementProvider берёт сама
+	// (AddRef) и сама отпускает; оставленная здесь «для UIA» не отпускалась бы
+	// никем (замер с настоящим клиентом: у корня после ухода клиента оставалось
+	// ровно по ссылке на каждый WM_GETOBJECT), и корень каждого окна, которое
+	// хоть раз читал клиент, оставался бы осиротевшим до конца процесса.
+	if _, ok := root.tryAddRef(); !ok {
+		return 0, false // мост сняли, пока шёл запрос
+	}
+	defer root.unref()
 	ret, _, _ := procUiaReturnRawElementProvider.Call(hwnd, wparam, lparam, root.simplePtr())
 	uiaLog("WM_GETOBJECT → корень id=%d, ret=%#x", root.id, ret)
 	return ret, true
@@ -1601,9 +2013,9 @@ func uiaGetValue(this uintptr, out *uintptr) uintptr {
 		return win32.EInvalidArg
 	}
 	*out = 0
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, _, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
 	text := ""
 	if tp, ok := uiaTextOf(e); ok {
@@ -1626,9 +2038,9 @@ func uiaGetValueIsReadOnly(this uintptr, out *int32) uintptr {
 		return win32.EInvalidArg
 	}
 	*out = 1
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, _, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
 	if tp, ok := uiaTextOf(e); ok {
 		if !tp.AccessReadOnly() {
@@ -1653,9 +2065,9 @@ func uiaGetValueIsReadOnly(this uintptr, out *int32) uintptr {
 // Правка идёт на горутине движка: дерево виджетов принадлежит ей, а вызов
 // приходит из потока UIA.
 func uiaSetValue(this uintptr, bstr uintptr) uintptr {
-	e := uiaLookup(this)
-	if e == nil {
-		return win32.EFail
+	e, b, hr := uiaLive(this)
+	if hr != win32.SOK {
+		return hr
 	}
 	tp, ok := uiaTextOf(e)
 	if !ok {
@@ -1666,7 +2078,7 @@ func uiaSetValue(this uintptr, bstr uintptr) uintptr {
 		return uiaEElementNotEnabled
 	}
 	text := bstrToString(bstr)
-	e.b.host.PostToEngine(func() { setter.AccessSetText(text) })
+	b.host.PostToEngine(func() { setter.AccessSetText(text) })
 	uiaLog("SetValue(%d, %d симв.)", e.id, len([]rune(text)))
 	return win32.SOK
 }

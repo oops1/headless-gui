@@ -91,6 +91,10 @@ func (w *Win32Window) applyOpaqueRegion(bands []image.Rectangle, full image.Rect
 // тень, а смешать её некому — она вышла бы чёрной рамкой. Порядок важен:
 // сперва форма, потом пиксели — наоборот окно на мгновение показало бы кадр
 // в старой форме.
+// PopupRegionIgnoresBands — полосы закрашенной части этому бэкенду не нужны
+// (см. BlitPopupRegion): хост попапов их тогда не считает.
+func (w *Win32Window) PopupRegionIgnoresBands() bool { return true }
+
 func (w *Win32Window) BlitPopupRegion(img *image.RGBA, _ []image.Rectangle) {
 	if img == nil {
 		return

@@ -11,6 +11,7 @@ package base
 import (
 	"image"
 	"image/color"
+	"sync"
 
 	"github.com/oops1/headless-gui/v4/widget/treeview"
 )
@@ -92,6 +93,17 @@ type TreeViewWidget struct {
 	// nodeMenu — меню, отданное движку из ContextMenuAt: рисует его виджет,
 	// которому оно принадлежит (см. contextmenuat.go).
 	nodeMenu RowMenuHost
+
+	// selPost — рассылка события выделения, отложенного сверкой и стоящего в
+	// очереди движка (см. postPendingSelection).
+	selPostMu sync.Mutex
+	selPost   *treeSelPost
+}
+
+// treeSelPost — стоящая в очереди рассылка: owner — движок, в чью очередь
+// она поставлена.
+type treeSelPost struct {
+	owner any
 }
 
 // ContextMenuAt собирает меню для узла под точкой (ContextMenuProvider).
@@ -124,6 +136,55 @@ func (w *TreeViewWidget) Draw(ctx DrawContext) {
 	adapter := &treeViewDrawAdapter{ctx: ctx, outer: ctx.Clip()}
 	w.Tree.Draw(adapter)
 	w.drawDisabledOverlay(ctx)
+	w.postPendingSelection()
+}
+
+// postPendingSelection отправляет в поток интерфейса движка рассылку события
+// выделения, которое отложила сверка со структурой дерева (выбранный узел
+// убрали).
+//
+// Сама отрисовка его не рассылает: кадр идёт под замком кадра движка, и
+// обработчик, показавший оттуда диалог (ShowModal берёт тот же замок), повис
+// бы навсегда. Функция из очереди (base.PostFor) выполняется перед очередным
+// кадром без замков движка. Пока прежняя рассылка ждёт очереди того же
+// движка, новая не ставится. У дерева вне движка очереди нет — событие ждёт
+// ближайшего ввода, как и раньше.
+func (w *TreeViewWidget) postPendingSelection() {
+	if !w.Tree.HasPendingSelection() {
+		return
+	}
+	owner := OwnerOf(w)
+	if _, queued := owner.(OwnerPoster); !queued {
+		return
+	}
+	w.selPostMu.Lock()
+	// Движок вынесенного диалога останавливается, не разобрав очередь, и
+	// дерево возвращается в главный: рассылка, ждущая в очереди ДРУГОГО
+	// движка, эту не заменяет.
+	if p := w.selPost; p != nil && p.owner == owner {
+		w.selPostMu.Unlock()
+		return
+	}
+	mine := &treeSelPost{owner: owner}
+	w.selPost = mine
+	w.selPostMu.Unlock()
+
+	run := func() {
+		w.selPostMu.Lock()
+		if w.selPost == mine {
+			w.selPost = nil
+		}
+		w.selPostMu.Unlock()
+		w.Tree.FlushSelection()
+		w.applyDirty()
+	}
+	if !PostFor(w, run) {
+		w.selPostMu.Lock()
+		if w.selPost == mine {
+			w.selPost = nil
+		}
+		w.selPostMu.Unlock()
+	}
 }
 
 // ─── Overlay (контекстное меню узла) ───────────────────────────────────────
@@ -201,6 +262,29 @@ func (w *TreeViewWidget) OnMouseButton(e MouseEvent) bool {
 	// узла/скролл — весь виджет (см. ядро treeview).
 	w.applyDirty()
 	return consumed
+}
+
+// treeScrollbarW — ширина полосы прокрутки дерева (treeview.scrollbarWidth;
+// пакет treeview её не экспортирует).
+const treeScrollbarW = 12
+
+// WantsCapture просит захват мыши на нажатие, которое может стать
+// перетаскиванием: по полосе прокрутки и — при CanUserDragNodes — по узлу.
+// Без захвата отпускание за границами дерева до него не доходило вовсе:
+// ползунок продолжал ездить за мышью с отпущенной кнопкой, а узел «бросался»
+// при следующем заходе курсора в дерево.
+func (w *TreeViewWidget) WantsCapture(e MouseEvent) bool {
+	if e.Button != MouseLeft || !e.Pressed || !w.IsEnabled() {
+		return false
+	}
+	b := w.Bounds()
+	if !image.Pt(e.X, e.Y).In(b) {
+		return false
+	}
+	if e.X >= b.Max.X-treeScrollbarW {
+		return true
+	}
+	return w.Tree.CanUserDragNodes && w.Tree.ItemAtY(e.Y) != nil
 }
 
 // OnMouseMove обрабатывает перемещение.

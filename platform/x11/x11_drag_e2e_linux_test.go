@@ -3,6 +3,7 @@
 package x11
 
 import (
+	"encoding/binary"
 	"reflect"
 	"sync"
 	"testing"
@@ -60,13 +61,13 @@ func TestX11E2E_DragBetweenWindows(t *testing.T) {
 	}
 
 	bx, by := b.GetPosition()
-	a.handleX11Event(motion(bx+20, by+30, 0))
+	sendToPump(a, motion(bx+20, by+30, 0))
 	waitFor(t, "XdndStatus принят", func() bool {
 		a.drag.mu.Lock()
 		defer a.drag.mu.Unlock()
 		return a.drag.accepted
 	})
-	a.handleX11Event(buttonEv(5, 1))
+	sendToPump(a, buttonEv(5, 1))
 
 	select {
 	case e := <-done:
@@ -97,6 +98,21 @@ func TestX11E2E_DragBetweenWindows(t *testing.T) {
 	if a.drag.active.Load() {
 		t.Error("источник остался активным")
 	}
+}
+
+// sendToPump подаёт событие окну через сервер (SendEvent с пустой маской — его
+// получает клиент, создавший окно), чтобы разобрал его насос событий окна, а
+// не горутина теста. Обработчик движения сам спрашивает сервер (свойства
+// приёмника), и читать ответ вправе только насос: позвать handleX11Event из
+// теста — значит читать соединение из двух горутин сразу, и ответ достаётся
+// не той.
+func sendToPump(w *X11Window, ev []byte) {
+	req := make([]byte, 44)
+	req[0] = 25 // SendEvent
+	binary.LittleEndian.PutUint16(req[2:4], 11)
+	binary.LittleEndian.PutUint32(req[4:8], w.wid)
+	copy(req[12:], ev)
+	w.x11Send(req)
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {

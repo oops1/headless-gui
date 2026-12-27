@@ -6,10 +6,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
+	"io"
 	"net"
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/oops1/headless-gui/v4/internal/clipimage"
@@ -23,16 +25,18 @@ import (
 // Чистый Go без CGO и внешних зависимостей.
 // Общается с X-сервером напрямую через Unix socket.
 type X11Window struct {
-	conn      net.Conn
-	screen    x11Screen
-	rootWin   uint32
-	wid       uint32 // window ID
-	appID     string // идентификатор для WM_CLASS (пусто — имя исполняемого файла)
-	gcID      uint32 // graphics context ID
-	width     int
-	height    int
-	title     string
-	maximized bool
+	conn    net.Conn
+	screen  x11Screen
+	rootWin uint32
+	wid     uint32 // window ID
+	appID   string // идентификатор для WM_CLASS (пусто — имя исполняемого файла)
+	gcID    uint32 // graphics context ID
+	width   int
+	height  int
+	title   string
+	// maximized — окно развёрнуто. Атомарный: пишет цикл событий по
+	// _NET_WM_STATE (x11SyncWMState), читает IsMaximized из горутины приложения.
+	maximized atomic.Bool
 	// closed — окно закрыто/уничтожается. Атомарный: главное окно читает его в
 	// RunEventLoop, вторичное — в eventPumpLoop, а Close() (для вторичного окна
 	// вызывается из горутины teardown) пишет — доступ из разных горутин.
@@ -40,6 +44,29 @@ type X11Window struct {
 
 	seqNum uint16 // sequence number for requests
 	mu     sync.Mutex
+
+	// Ответы, которых ждут (x11Await). Запрос-ответ бывает вложенным: событие,
+	// пришедшее раньше ответа, разбирается на месте, и его обработчик сам
+	// спрашивает сервер. awaiting — номера запросов, ждущих ответа; answered —
+	// их ответы, прочитанные вложенным ожиданием (nil — запрос отвергнут).
+	// Запрос-ответ ведёт только горутина, читающая соединение. awMu это правило
+	// не отменяет: он лишь не даёт его нарушению (второй горутине в x11Await)
+	// испортить срезы и уронить процесс. На время чтения сокета не держится.
+	awMu     sync.Mutex
+	awaiting []uint16
+	answered map[uint16][]byte
+	// Ошибки, которых не ждёт ни один запрос с ответом: их ловят проверки
+	// x11SyncCheck. Прочесть такую ошибку может и вложенное ожидание, поэтому
+	// она не отдаётся тому, кто её прочёл, а записывается сюда по номеру
+	// запроса, и каждая проверка ищет ошибки своих запросов. syncChecks —
+	// сколько проверок идёт; вне проверок ошибки не копятся. Под awMu.
+	syncChecks int
+	strayErrs  []uint16
+
+	// authDisplay — номер дисплея для поиска cookie в Xauthority. Пусто —
+	// соединение без авторизации: его задаёт connect, а окно на готовом
+	// соединении (тесты) файл не читает.
+	authDisplay string
 
 	// blitBuf — переиспользуемый буфер BGRA-конвертации для PutImage
 	// (раньше выделялся полный кадр на каждый блит). blitMu сериализует
@@ -329,6 +356,7 @@ func (w *X11Window) connect() error {
 		return fmt.Errorf("x11: connect to %s: %w", sockPath, err)
 	}
 	w.conn = conn
+	w.authDisplay = sockPath[len("/tmp/.X11-unix/X"):]
 
 	// X11 connection setup
 	if err := w.x11Setup(); err != nil {
@@ -371,6 +399,9 @@ func (w *X11Window) Create(title string, width, height int) error {
 	w.atomWMStateFullscreen = w.x11InternAtom("_NET_WM_STATE_FULLSCREEN")
 	w.atomWMStateAbove = w.x11InternAtom("_NET_WM_STATE_ABOVE")
 	w.atomNetSupported = w.x11InternAtom("_NET_SUPPORTED")
+	// Значок: атом берётся здесь, пока соединение читает только Create —
+	// запрос-ответ из SetIcon у показанного окна делил бы сокет с циклом событий.
+	w.atomNetWMIcon = w.x11InternAtom("_NET_WM_ICON")
 	w.atomFsMonitors = w.x11InternAtom("_NET_WM_FULLSCREEN_MONITORS")
 	w.atomWMStateHidden = w.x11InternAtom("_NET_WM_STATE_HIDDEN")
 	w.atomWMStateProp = w.x11InternAtom("WM_STATE")
@@ -640,7 +671,7 @@ func (w *X11Window) handleX11Event(buf []byte) {
 	// core-кодам событий: firstEvent — динамический код за пределами core
 	// диапазона, а w.shm нередко nil (SHM не инициализировался/недоступен).
 	if w.shm != nil && !w.shm.fallback && evType == w.shm.firstEvent {
-		w.x11ShmCompletion()
+		w.x11ShmCompletion(buf)
 		return
 	}
 	// XFixes SelectionNotify: у CLIPBOARD сменился владелец (подписка — по
@@ -914,55 +945,58 @@ func (w *X11Window) x11ReloadKeyboardMapping() {
 	binary.LittleEndian.PutUint16(req[2:4], 2)
 	req[4] = first
 	req[5] = byte(count)
-	w.mu.Lock()
-	w.conn.Write(req)
-	w.seqNum++
-	w.mu.Unlock()
-
-	pkt := make([]byte, 32)
-	for i := 0; i < 4096; i++ { // предохранитель от бесконечного цикла
-		if !w.readFull(pkt) {
-			return
-		}
-		switch pkt[0] {
-		case 1: // наш reply
-			symsPer := int(pkt[1])
-			length := int(binary.LittleEndian.Uint32(pkt[4:8])) * 4
-			data := make([]byte, length)
-			if !w.readFull(data) || symsPer == 0 {
-				return
-			}
-			syms := make([]uint32, length/4)
-			for j := range syms {
-				syms[j] = binary.LittleEndian.Uint32(data[j*4 : j*4+4])
-			}
-			w.minKeycode = first
-			w.symsPerCode = symsPer
-			w.keysyms = syms
-			return
-		case 0: // error-пакет (32 байта) — запрос отвергнут
-			return
-		default: // обычное событие — обрабатываем на месте
-			if full, ok := w.x11CompleteEvent(pkt); ok && full != nil {
-				w.handleX11Event(full)
-			}
-		}
+	seq, ok := w.x11SendSeq(req)
+	if !ok {
+		return
 	}
+	// Ответ: 32-байтовый заголовок + length*4 байт keysym'ов.
+	reply, ok := w.x11AwaitReply(seq, x11ReplyMax)
+	if !ok {
+		return
+	}
+	symsPer := int(reply[1])
+	data := reply[32:]
+	if symsPer == 0 {
+		return
+	}
+	syms := make([]uint32, len(data)/4)
+	for j := range syms {
+		syms[j] = binary.LittleEndian.Uint32(data[j*4 : j*4+4])
+	}
+	w.minKeycode = first
+	w.symsPerCode = symsPer
+	w.keysyms = syms
 }
 
 func (w *X11Window) Close() {
 	w.closed.Store(true)
+	// Сервер, переставший читать сокет, держит блит в conn.Write — под blitMu
+	// и w.mu. Прощальные запросы ниже ждут w.mu, а x11ShmClose — blitMu, и без
+	// срока записи Close не дошёл бы до conn.Close(), который один и может
+	// отпустить застрявшую запись. Срок ставится мимо замков и действует на
+	// запись, уже идущую.
+	if w.conn != nil {
+		_ = w.conn.SetWriteDeadline(time.Now().Add(x11CloseWriteGrace))
+	}
 	// Обещанные виртуальные файлы без окна отдавать некому: приложение узнаёт
 	// об этом через WithRelease и убирает своё.
 	w.clip.Cleanup()
-	// Освобождаем локальный маппинг SHM-сегмента (см. x11ShmClose): серверную
-	// половину X-сервер снимает сам при закрытии соединения.
-	w.x11ShmClose()
 	w.x11FreeArgbColormap()
+	// Соединение закрывается ДО снятия отображения SHM-сегмента: запросов после
+	// этого нет, а блит, застрявший в записи, получает ошибку и отдаёт blitMu.
 	if w.conn != nil {
 		w.conn.Close()
 	}
+	// Локальное отображение SHM-сегмента снимается под blitMu (см.
+	// x11ShmClose): серверную половину X-сервер снимает сам при закрытии
+	// соединения. Блит после этого видит shm.data == nil и в сегмент не пишет.
+	w.x11ShmClose()
 }
+
+// x11CloseWriteGrace — сколько Close даёт записи в сокет (застрявшему блиту и
+// своим прощальным запросам), прежде чем закрыть соединение. Живому серверу
+// срок не мешает: запросы малы и уходят сразу.
+const x11CloseWriteGrace = 250 * time.Millisecond
 
 func (w *X11Window) SetTitle(title string) {
 	w.title = title
@@ -1042,20 +1076,20 @@ func (w *X11Window) Minimize() {
 func (w *X11Window) Maximize() {
 	if w.wid != 0 {
 		w.x11ToggleMaximize(true)
-		w.maximized = true
+		w.maximized.Store(true)
 	}
 }
 
 func (w *X11Window) Restore() {
 	if w.wid != 0 {
 		w.x11ToggleMaximize(false)
-		w.maximized = false
+		w.maximized.Store(false)
 		w.x11ApplyRestoreSize() // размер, заказанный развёрнутому окну
 	}
 }
 
 func (w *X11Window) IsMaximized() bool {
-	return w.maximized
+	return w.maximized.Load()
 }
 
 // SetCornerRadius — скругление окна на X11 (пока no-op).
@@ -1168,35 +1202,265 @@ func (w *X11Window) x11Send(data []byte) {
 		// функции и после закрытия — ронять из-за них процесс нельзя.
 		return
 	}
+	w.x11Write(data)
+}
+
+// x11Write пишет запросы в соединение и ведёт счёт номеров последовательности.
+// Зовётся под w.mu. В data может быть несколько запросов: счётчик растёт на
+// каждый, как у сервера (x11CountRequests), — по нему ответы отличают от чужих.
+func (w *X11Window) x11Write(data []byte) {
 	w.conn.Write(data)
-	w.seqNum++
+	w.seqNum += uint16(x11CountRequests(data))
+}
+
+// x11SendSeq — x11Send, возвращающий номер последовательности запроса (в пачке
+// — последнего): с ним сверяют ответ (x11Await). false — соединения нет.
+func (w *X11Window) x11SendSeq(data []byte) (uint16, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.conn == nil {
+		return 0, false
+	}
+	w.x11Write(data)
+	return w.seqNum, true
+}
+
+// x11ReplyMax — предел хвоста ответа у запросов с небольшими ответами.
+const x11ReplyMax = 1 << 20
+
+// x11AwaitReply читает пакеты до ответа на запрос seq и возвращает его целиком
+// (32 байта заголовка и хвост). false — запрос отвергнут, хвост длиннее
+// maxExtra (он выброшен) или соединение оборвано.
+func (w *X11Window) x11AwaitReply(seq uint16, maxExtra int) ([]byte, bool) {
+	return w.x11Await(seq, maxExtra)
+}
+
+// x11Await — общий цикл «читать до ответа» для всех запросов с ответом.
+//
+// Между запросом и ответом сервер присылает что угодно: события, ошибки более
+// ранних запросов без ответа, ответы, которых уже никто не ждёт. Чей пакет,
+// решает номер последовательности (x11ClassifyPacket), а не то, что он пришёл
+// первым:
+//   - событие разбирается на месте — выбросить его значило бы потерять ввод;
+//   - чужая ошибка пропускается; если её не ждёт и внешнее ожидание, она
+//     записывается по номеру запроса (x11NoteStrayError) — так проверки
+//     x11SyncCheck ловят отказ в предшествующем запросе, кто бы из вложенных
+//     ожиданий её ни прочёл;
+//   - чужой ответ выбрасывается вместе с хвостом, иначе хвост разобрался бы
+//     как поток событий.
+//
+// Обработчик события может сам спросить сервер, и тогда вложенное ожидание
+// прочтёт ответ внешнего раньше своего. Он не теряется: ответы и ошибки
+// запросов из awaiting складываются в answered, и внешнее ожидание берёт свой
+// оттуда.
+//
+// Заголовок пакета берётся через x11ReadPacket: событие, отложенное
+// заглядыванием readEvent, стоит в потоке раньше всего, что ещё в сокете.
+func (w *X11Window) x11Await(seq uint16, maxExtra int) ([]byte, bool) {
+	w.awMu.Lock()
+	w.awaiting = append(w.awaiting, seq)
+	w.awMu.Unlock()
+	defer w.x11AwaitDone(seq)
+
+	hdr := make([]byte, 32)
+	for i := 0; i < 4096; i++ { // предохранитель от бесконечного цикла
+		if r, ok := w.x11StashedAnswer(seq); ok {
+			// Ответ прочитало вложенное ожидание.
+			if r == nil || len(r)-32 > maxExtra {
+				return nil, false
+			}
+			return r, true
+		}
+		if !w.x11ReadPacket(hdr) {
+			return nil, false
+		}
+		switch x11ClassifyPacket(hdr, seq) {
+		case x11PktReply:
+			return w.x11ReplyTail(hdr, maxExtra)
+		case x11PktError:
+			return nil, false
+		case x11PktOtherError:
+			if other := binary.LittleEndian.Uint16(hdr[2:4]); w.x11Awaited(other) {
+				w.x11StashAnswer(other, nil)
+			} else {
+				w.x11NoteStrayError(other)
+			}
+		case x11PktOtherReply:
+			other := binary.LittleEndian.Uint16(hdr[2:4])
+			if !w.x11Awaited(other) {
+				w.x11Discard(x11ReplyExtra(hdr))
+				continue
+			}
+			// Предел внешнему ожиданию неизвестен: берём самый большой из
+			// используемых, свой оно проверит само.
+			full, _ := w.x11ReplyTail(hdr, native.MaxDnDBytes)
+			w.x11StashAnswer(other, full)
+		default:
+			full, ok := w.x11CompleteEvent(hdr)
+			if !ok {
+				return nil, false
+			}
+			if full != nil {
+				w.handleX11Event(full)
+			}
+		}
+	}
+	return nil, false
+}
+
+// x11ReplyTail дочитывает хвост ответа с заголовком hdr и возвращает ответ
+// целиком в новом срезе. Хвост длиннее maxExtra выбрасывается — false.
+func (w *X11Window) x11ReplyTail(hdr []byte, maxExtra int) ([]byte, bool) {
+	extra := x11ReplyExtra(hdr)
+	if extra > maxExtra {
+		w.x11Discard(extra)
+		return nil, false
+	}
+	full := make([]byte, 32+extra)
+	copy(full, hdr)
+	if extra > 0 && !w.readFull(full[32:]) {
+		return nil, false
+	}
+	return full, true
+}
+
+// x11AwaitDone снимает ожидание ответа на запрос seq вместе с отложенным для
+// него ответом. Снимается именно своё (последнее с этим номером), а не
+// последнее в списке: при нарушении правила «читает одна горутина» список
+// остаётся целым.
+func (w *X11Window) x11AwaitDone(seq uint16) {
+	w.awMu.Lock()
+	defer w.awMu.Unlock()
+	for i := len(w.awaiting) - 1; i >= 0; i-- {
+		if w.awaiting[i] == seq {
+			w.awaiting = append(w.awaiting[:i], w.awaiting[i+1:]...)
+			break
+		}
+	}
+	delete(w.answered, seq)
+}
+
+// x11StashedAnswer — ответ на запрос seq, отложенный вложенным ожиданием
+// (nil — ошибка).
+func (w *X11Window) x11StashedAnswer(seq uint16) ([]byte, bool) {
+	w.awMu.Lock()
+	defer w.awMu.Unlock()
+	r, ok := w.answered[seq]
+	return r, ok
+}
+
+// x11Awaited — ждёт ли ответа на запрос seq другое (внешнее) ожидание. Зовётся
+// для чужих пакетов: номер самого читающего ожидания сюда не попадает.
+func (w *X11Window) x11Awaited(seq uint16) bool {
+	w.awMu.Lock()
+	defer w.awMu.Unlock()
+	for _, s := range w.awaiting {
+		if s == seq {
+			return true
+		}
+	}
+	return false
+}
+
+// x11StashAnswer откладывает ответ (nil — ошибку) для внешнего ожидания.
+func (w *X11Window) x11StashAnswer(seq uint16, full []byte) {
+	w.awMu.Lock()
+	defer w.awMu.Unlock()
+	if w.answered == nil {
+		w.answered = map[uint16][]byte{}
+	}
+	w.answered[seq] = full
+}
+
+// x11NoteStrayError записывает ошибку запроса seq, которой не ждёт ни одно
+// ожидание ответа. Вне проверок x11SyncCheck она никому не нужна.
+func (w *X11Window) x11NoteStrayError(seq uint16) {
+	w.awMu.Lock()
+	defer w.awMu.Unlock()
+	if w.syncChecks > 0 {
+		w.strayErrs = append(w.strayErrs, seq)
+	}
+}
+
+// x11SyncBegin открывает проверку запросов без ответа: возвращает номер,
+// который получит следующий отправленный запрос, и начинает запись «ничьих»
+// ошибок. Каждому вызову обязан соответствовать x11SyncCheck.
+func (w *X11Window) x11SyncBegin() uint16 {
+	w.mu.Lock()
+	first := w.seqNum + 1
+	w.mu.Unlock()
+	w.awMu.Lock()
+	w.syncChecks++
+	w.awMu.Unlock()
+	return first
+}
+
+// x11SyncEnd закрывает проверку и сообщает, отвергнут ли хоть один запрос с
+// номером от first до marker (не включая его). Номера 16-битные и идут по
+// кругу — сравнение по расстоянию от first.
+func (w *X11Window) x11SyncEnd(first, marker uint16) (failed bool) {
+	w.awMu.Lock()
+	defer w.awMu.Unlock()
+	for _, e := range w.strayErrs {
+		if e-first < marker-first {
+			failed = true
+			break
+		}
+	}
+	if w.syncChecks--; w.syncChecks <= 0 {
+		w.syncChecks = 0
+		w.strayErrs = w.strayErrs[:0]
+	}
+	return failed
+}
+
+// x11ReadPacket читает 32-байтовый заголовок следующего пакета сервера.
+// Первым отдаётся событие, отложенное заглядыванием readEvent (keys.pend): оно
+// прочитано из сокета раньше остального, и его хвост (GenericEvent) ещё лежит
+// в сокете следующим. Прочти ожидание ответа сокет мимо него — приняло бы
+// этот хвост за пакеты.
+func (w *X11Window) x11ReadPacket(hdr []byte) bool {
+	if w.x11TakePend(hdr) {
+		return true
+	}
+	return w.readFull(hdr)
 }
 
 func (w *X11Window) x11Setup() error {
-	// Connection setup: byte-order=0x6C (little-endian), protocol 11.0
-	setup := []byte{0x6C, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0}
-	w.conn.Write(setup)
-
-	// Читаем ответ
-	hdr := make([]byte, 8)
-	if _, err := w.conn.Read(hdr); err != nil {
+	// Connection setup: byte-order=0x6C (little-endian), protocol 11.0 и, если
+	// для дисплея в Xauthority лежит cookie, — она: сервер с включённой
+	// авторизацией (обычный случай вне WSLg и Xvfb) соединение без неё
+	// отклоняет.
+	var authName string
+	var authData []byte
+	if cookie, ok := x11LookupCookie(w.authDisplay); ok {
+		authName, authData = x11AuthCookieName, cookie
+	}
+	if _, err := w.conn.Write(x11SetupRequest(authName, authData)); err != nil {
 		return err
 	}
 
-	if hdr[0] == 0 { // Failed
-		return fmt.Errorf("x11 connection refused")
+	// Ответ читаем ЦЕЛИКОМ: одиночный Read вправе вернуть меньше (ответ с
+	// длинным списком экранов и visual'ов не помещается в одну порцию сокета),
+	// и разбор шёл бы по недочитанным байтам.
+	hdr := make([]byte, 8)
+	if _, err := io.ReadFull(w.conn, hdr); err != nil {
+		return err
 	}
-
-	// Успех или authenticate — читаем дополнительные данные
-	addLen := int(binary.LittleEndian.Uint16(hdr[6:8])) * 4
-	addData := make([]byte, addLen)
-	total := 0
-	for total < addLen {
-		n, err := w.conn.Read(addData[total:])
-		if err != nil {
-			return err
-		}
-		total += n
+	addData := make([]byte, int(binary.LittleEndian.Uint16(hdr[6:8]))*4)
+	if _, err := io.ReadFull(w.conn, addData); err != nil {
+		return err
+	}
+	switch hdr[0] {
+	case 1: // Success
+	case 0: // Failed: причина — строка длиной hdr[1] в начале тела
+		reason := addData[:min(int(hdr[1]), len(addData))]
+		return fmt.Errorf("x11 connection refused: %s", reason)
+	default: // Authenticate: многошаговую авторизацию окно не умеет
+		return fmt.Errorf("x11: сервер требует авторизацию, которой нет (ответ %d)", hdr[0])
+	}
+	if len(addData) < 32 {
+		return fmt.Errorf("x11: setup data too short")
 	}
 
 	// resource-id-base/mask — база для клиентских ID (см. x11GenID).
@@ -1358,28 +1622,20 @@ func (w *X11Window) x11SetClass(wid uint32, id string) {
 	w.x11ChangeProperty(wid, 67 /*WM_CLASS*/, 31 /*STRING*/, 8, data)
 }
 
+// x11ChangeProperty записывает свойство окна; длинные данные — частями под
+// захватом сервера (x11ChangePropertyPlan в x11wire.go).
+//
+// Все запросы одной записи уходят под одним замком отправки: между частями не
+// вклинится запрос другой горутины (кадр), а снятие захвата сервера уходит
+// сразу за последней частью — и при ошибке записи тоже (оборванное соединение
+// сервер освобождает от захвата сам).
 func (w *X11Window) x11ChangeProperty(wid, property, propType uint32, format int, data []byte) {
-	dataLen := len(data)
-	pad := (4 - dataLen%4) % 4
-	reqLen := 6 + (dataLen+pad)/4
-
-	buf := make([]byte, reqLen*4)
-	buf[0] = 18 // ChangeProperty
-	buf[1] = 0  // mode = Replace
-	binary.LittleEndian.PutUint16(buf[2:4], uint16(reqLen))
-	binary.LittleEndian.PutUint32(buf[4:8], wid)
-	binary.LittleEndian.PutUint32(buf[8:12], property)
-	binary.LittleEndian.PutUint32(buf[12:16], propType)
-	buf[16] = byte(format)
-	nElements := dataLen
-	if format == 32 {
-		nElements = dataLen / 4
-	} else if format == 16 {
-		nElements = dataLen / 2
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.conn == nil {
+		return
 	}
-	binary.LittleEndian.PutUint32(buf[20:24], uint32(nElements))
-	copy(buf[24:], data)
-	w.x11Send(buf)
+	x11ChangePropertyPlan(wid, property, propType, format, data, w.x11Write)
 }
 
 // x11LoadKeyboardMapping запрашивает таблицу keysym'ов (GetKeyboardMapping).
@@ -1387,40 +1643,7 @@ func (w *X11Window) x11ChangeProperty(wid, property, propType uint32, format int
 // последовательно, как в x11InternAtom. Ошибки не фатальны: без таблицы
 // ввод символов деградирует до упрощённого маппинга.
 func (w *X11Window) x11LoadKeyboardMapping() {
-	first := w.minKeycode
-	if first == 0 {
-		first = 8
-	}
-	count := 255 - int(first) + 1
-
-	req := make([]byte, 8)
-	req[0] = 101 // GetKeyboardMapping
-	binary.LittleEndian.PutUint16(req[2:4], 2)
-	req[4] = first
-	req[5] = byte(count)
-	w.mu.Lock()
-	w.conn.Write(req)
-	w.seqNum++
-	w.mu.Unlock()
-
-	// Ответ: 32-байтовый заголовок + length*4 байт keysym'ов.
-	hdr := make([]byte, 32)
-	if !w.readFull(hdr) || hdr[0] != 1 {
-		return
-	}
-	symsPer := int(hdr[1])
-	length := int(binary.LittleEndian.Uint32(hdr[4:8])) * 4
-	data := make([]byte, length)
-	if !w.readFull(data) || symsPer == 0 {
-		return
-	}
-	syms := make([]uint32, length/4)
-	for i := range syms {
-		syms[i] = binary.LittleEndian.Uint32(data[i*4 : i*4+4])
-	}
-	w.minKeycode = first
-	w.symsPerCode = symsPer
-	w.keysyms = syms
+	w.x11ReloadKeyboardMapping()
 }
 
 // readFull дочитывает buf целиком (false — ошибка соединения).
@@ -1513,18 +1736,16 @@ func (w *X11Window) x11InternAtom(name string) uint32 {
 	binary.LittleEndian.PutUint16(buf[4:6], uint16(nameLen))
 	copy(buf[8:], nameBytes)
 
-	w.mu.Lock()
-	w.conn.Write(buf)
-	w.seqNum++
-	w.mu.Unlock()
-
-	// Читаем ответ (32 байта) ЦЕЛИКОМ: одиночный Read может вернуть меньше,
-	// тогда reply[8:12] — мусор, а следующий InternAtom прочитает хвост и
-	// рассинхронизирует ВСЕ последующие атомы (в т.ч. _MOTIF_WM_HINTS → WM
-	// игнорирует borderless и рисует рамку). Интерн идёт до MapWindow, события
-	// не вклиниваются, поэтому readFull здесь достаточно.
-	reply := make([]byte, 32)
-	if !w.readFull(reply) {
+	// Ответ читается ЦЕЛИКОМ и сверяется по номеру последовательности: одиночный
+	// Read может вернуть меньше, а чужой пакет на месте ответа дал бы мусор
+	// вместо атома и рассинхронизировал ВСЕ последующие атомы (в т.ч.
+	// _MOTIF_WM_HINTS → WM игнорирует borderless и рисует рамку).
+	seq, ok := w.x11SendSeq(buf)
+	if !ok {
+		return 0
+	}
+	reply, ok := w.x11AwaitReply(seq, x11ReplyMax)
+	if !ok {
 		return 0
 	}
 	return binary.LittleEndian.Uint32(reply[8:12])

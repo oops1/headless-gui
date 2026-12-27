@@ -47,7 +47,7 @@ func newX11DragWindow(t *testing.T) (*X11Window, *x11Fake) {
 	client, server := net.Pipe()
 	f := &x11Fake{}
 	go func() {
-		for {
+		for seq := uint16(1); ; seq++ {
 			hdr := make([]byte, 4)
 			if _, err := readAll(server, hdr); err != nil {
 				return
@@ -69,7 +69,7 @@ func newX11DragWindow(t *testing.T) (*X11Window, *x11Fake) {
 			f.mu.Unlock()
 			if custom != nil {
 				if rep := custom(req); rep != nil {
-					server.Write(rep)
+					server.Write(x11StampSeq(rep, seq))
 					continue
 				}
 			}
@@ -77,11 +77,11 @@ func newX11DragWindow(t *testing.T) (*X11Window, *x11Fake) {
 			case 26: // GrabPointer
 				rep := make([]byte, 32)
 				rep[0], rep[1] = 1, status
-				server.Write(rep)
+				server.Write(x11StampSeq(rep, seq))
 			case 31: // GrabKeyboard
 				rep := make([]byte, 32)
 				rep[0] = 1
-				server.Write(rep)
+				server.Write(x11StampSeq(rep, seq))
 			}
 		}
 	}()

@@ -360,7 +360,9 @@ type Win32Window struct {
 	// Create. Задаётся до создания окна.
 	initial native.InitialPlacement
 
-	maximized bool
+	// maximized — окно развёрнуто. Атомарно: пишет поток окна, а читают его
+	// и с горутины движка (RoundsCorners).
+	maximized atomic.Bool
 
 	// fs — полный экран (fullscreen_windows.go). Пока он включён, maximized
 	// хранит «было ли окно развёрнуто до него» — IsMaximized возвращает это же.
@@ -378,7 +380,13 @@ type Win32Window struct {
 
 	// cornerRadius — радиус скругления углов окна (0 = прямые). Реализуется
 	// через регион окна (SetWindowRgn), переприменяется при resize.
-	cornerRadius int
+	// Атомарно: задаётся с любой горутины (смена темы), читается потоком окна
+	// и горутиной движка (RoundsCorners).
+	cornerRadius atomic.Int32
+	// dwmRoundRefused — DWM отказался скруглить это окно, когда applyCorners
+	// просил (DWMWA_WINDOW_CORNER_PREFERENCE вернул ошибку на Windows 11).
+	// Пишет applyCorners на потоке окна, читает RoundsCorners.
+	dwmRoundRefused atomic.Bool
 	// popupBands — выкройка окна-попапа, применённая последней. Нужна,
 	// чтобы не переустанавливать её на каждый блит: SetWindowRgn перестраивает
 	// форму окна, и лишний вызов виден как мигание.
@@ -777,6 +785,9 @@ func (w *Win32Window) applyLayeredAlpha() {
 }
 
 func (w *Win32Window) createInternal(title string, width, height int, style, exStyle uint32, showCmd uintptr, centerOnScreen bool) error {
+	// Поток снова заводит окна: прежняя запись о завершённом цикле сообщений
+	// (от другого потока с тем же идентификатором или прошлого цикла) не про него.
+	loopEnded.Delete(windows.GetCurrentThreadId())
 	runtime.LockOSThread() // Win32 UI должен работать в одном потоке
 
 	w.title = title
@@ -891,6 +902,9 @@ func (w *Win32Window) createInternal(title string, width, height int, style, exS
 }
 
 func (w *Win32Window) RunEventLoop() error {
+	tid := windows.GetCurrentThreadId()
+	loopEnded.Delete(tid)
+	defer loopEnded.Store(tid, true)
 	var m msg
 	for {
 		ret, _, _ := procGetMessageW.Call(
@@ -907,6 +921,16 @@ func (w *Win32Window) RunEventLoop() error {
 }
 
 func (w *Win32Window) Close() {
+	if w.hwnd != 0 && w.loopOver() {
+		// Цикл сообщений потока окна уже завершён (закрыто главное окно, идёт
+		// разборка): WM_CLOSE из очереди никто не достанет, и окно ОС
+		// оставалось на экране, пока жив процесс. Уничтожаем на месте —
+		// событий мыши, ради которых закрытие откладывается, уже не будет.
+		w.pendingClose = true
+		w.releaseOwnedOnClose()
+		procDestroyWindow.Call(uintptr(w.hwnd))
+		return
+	}
 	if w.hwnd != 0 && !w.pendingClose {
 		// Не вызываем DestroyWindow синхронно — это уничтожило бы окно
 		// во время обработки WM_LBUTTONDOWN, и WM_LBUTTONUP пролетел бы
@@ -916,6 +940,20 @@ func (w *Win32Window) Close() {
 		w.pendingClose = true
 		procPostMessageW.Call(uintptr(w.hwnd), uintptr(wmClose), 0, 0)
 	}
+}
+
+// loopEnded — потоки (по идентификатору), чей цикл сообщений RunEventLoop
+// завершился. Запись снимается, когда поток снова запускает цикл или создаёт
+// окно: идентификаторы потоков ОС выдаёт повторно.
+var loopEnded sync.Map
+
+// loopOver — вызов идёт на потоке окна, а его цикл сообщений уже завершён:
+// отложенное сообщением до окна не дойдёт.
+func (w *Win32Window) loopOver() bool {
+	if _, ended := loopEnded.Load(windows.GetCurrentThreadId()); !ended {
+		return false
+	}
+	return w.onUIThread()
 }
 
 func (w *Win32Window) SetTitle(title string) {
@@ -1079,26 +1117,28 @@ func (w *Win32Window) Maximize() {
 		// Развернуть полноэкранное окно значило бы вернуть таскбар. Просьба
 		// запоминается: после выхода окно будет развёрнуто.
 		w.fs.mu.Lock()
-		w.fs.snap.Maximized, w.maximized = true, true
+		w.fs.snap.Maximized = true
+		w.maximized.Store(true)
 		w.fs.mu.Unlock()
 		return
 	}
 	if w.hwnd != 0 {
 		procShowWindow.Call(uintptr(w.hwnd), uintptr(swMaximize))
-		w.maximized = true
+		w.maximized.Store(true)
 	}
 }
 
 func (w *Win32Window) Restore() {
 	if w.fs.on.Load() {
 		w.fs.mu.Lock()
-		w.fs.snap.Maximized, w.maximized = false, false
+		w.fs.snap.Maximized = false
+		w.maximized.Store(false)
 		w.fs.mu.Unlock()
 		return
 	}
 	if w.hwnd != 0 {
 		procShowWindow.Call(uintptr(w.hwnd), uintptr(swRestore))
-		w.maximized = false
+		w.maximized.Store(false)
 	}
 }
 
@@ -1112,9 +1152,9 @@ func (w *Win32Window) IsMaximized() bool {
 	}
 	if w.hwnd != 0 {
 		ret, _, _ := procIsZoomed.Call(uintptr(w.hwnd))
-		w.maximized = ret != 0
+		w.maximized.Store(ret != 0)
 	}
-	return w.maximized
+	return w.maximized.Load()
 }
 
 func (w *Win32Window) BlitRGBA(img *image.RGBA) {
@@ -1346,15 +1386,21 @@ const (
 	dwmwcpRoundSmall            = 3  // DWMWCP_ROUNDSMALL (малый радиус + тень)
 )
 
+// dwmSetCornerPref — вызов DWM, ставящий окну предпочтение формы углов.
+// Переменная: тест проверяет, кто и когда его зовёт.
+var dwmSetCornerPref = func(hwnd uintptr, pref int32) bool {
+	ret, _, _ := procDwmSetWindowAttribute.Call(
+		hwnd, uintptr(dwmwaWindowCornerPreference),
+		uintptr(unsafe.Pointer(&pref)), unsafe.Sizeof(pref))
+	return ret == 0 // S_OK
+}
+
 // setDwmCornerPref ставит предпочтение формы углов DWM как есть.
 func (w *Win32Window) setDwmCornerPref(pref int32) bool {
 	if w.hwnd == 0 {
 		return false
 	}
-	ret, _, _ := procDwmSetWindowAttribute.Call(
-		uintptr(w.hwnd), uintptr(dwmwaWindowCornerPreference),
-		uintptr(unsafe.Pointer(&pref)), unsafe.Sizeof(pref))
-	return ret == 0
+	return dwmSetCornerPref(uintptr(w.hwnd), pref)
 }
 
 // setNCRendering включает или снимает неклиентскую отрисовку DWM (тень,
@@ -1379,17 +1425,11 @@ func (w *Win32Window) setNCRendering(on bool) {
 // если вызов успешен (S_OK) — значит ОС поддерживает атрибут и применила его.
 // На Windows 10 атрибут не поддерживается → возвращает false (нужен фолбэк).
 func (w *Win32Window) setDwmCorner(round bool) bool {
-	if w.hwnd == 0 {
-		return false
-	}
 	pref := int32(dwmwcpDoNotRound)
 	if round {
 		pref = dwmwcpRound
 	}
-	ret, _, _ := procDwmSetWindowAttribute.Call(
-		uintptr(w.hwnd), uintptr(dwmwaWindowCornerPreference),
-		uintptr(unsafe.Pointer(&pref)), unsafe.Sizeof(pref))
-	return ret == 0 // S_OK
+	return w.setDwmCornerPref(pref)
 }
 
 // SetCornerRadius задаёт радиус скругления углов окна (0 = прямые).
@@ -1397,7 +1437,13 @@ func (w *Win32Window) setDwmCorner(round bool) bool {
 // на Windows 10 углы остаются прямыми (Caps.RoundCorners, applyCorners).
 // Безопасно в рантайме.
 func (w *Win32Window) SetCornerRadius(r int) {
-	w.cornerRadius = r
+	w.cornerRadius.Store(int32(r))
+	// Скругление и окно-тень — дело потока окна (как в SetShadowSource): со
+	// сменой темы метод зовут с горутины движка, и два потока разом
+	// пересоздавали бы буфер тени.
+	if w.hwnd != 0 && !w.onUIThread() && w.postUICall(w.applyCorners) {
+		return
+	}
 	w.applyCorners()
 }
 
@@ -1432,7 +1478,7 @@ func (w *Win32Window) applyCorners() {
 	w.setNCRendering(true)
 	w.applyFrameColor()
 	defer w.updateShadowWnd() // своя тень, если DWM её не даёт
-	if w.cornerRadius <= 0 || w.maximized || w.fs.on.Load() || w.style.borderless.Load() {
+	if w.cornersFlat() || w.style.borderless.Load() {
 		// Прямые углы (или развёрнутое окно, или Style.Borderless — тени у
 		// него нет, applyBorderless): DWM → не скруглять, регион снять.
 		w.setDwmCorner(false)
@@ -1440,9 +1486,13 @@ func (w *Win32Window) applyCorners() {
 		return
 	}
 	// Win11: мягкие углы средствами DWM — без жёсткого региона.
-	if Caps.RoundCorners && w.setDwmCorner(true) {
-		procSetWindowRgn.Call(uintptr(w.hwnd), 0, 1) // снимаем возможный старый регион
-		return
+	if Caps.RoundCorners {
+		ok := w.setDwmCorner(true)
+		w.dwmRoundRefused.Store(!ok) // до updateShadowWnd: она спросит RoundsCorners
+		if ok {
+			procSetWindowRgn.Call(uintptr(w.hwnd), 0, 1) // снимаем возможный старый регион
+			return
+		}
 	}
 	// Win10: DWM углы не скругляет, а скруглённый регион (SetWindowRgn), как
 	// раньше, отнимал у окна системную тень: светлое окно сливалось с тем, что
@@ -1492,11 +1542,24 @@ func (w *Win32Window) applyFrameColor() {
 		uintptr(unsafe.Pointer(&v)), unsafe.Sizeof(v))
 }
 
+// cornersFlat — окну сейчас положены прямые углы: скругление не задано, окно
+// развёрнуто или на весь экран.
+func (w *Win32Window) cornersFlat() bool {
+	return w.cornerRadius.Load() <= 0 || w.maximized.Load() || w.fs.on.Load()
+}
+
 // RoundsCorners — скруглены ли сейчас углы этого окна средствами ОС
 // (cornerRounder): только у окна со скруглением, не развёрнутого и не на весь
 // экран, и только на Windows 11 (DWMWA_WINDOW_CORNER_PREFERENCE). На Windows 10,
 // у окна с прямыми углами и у Style.Borderless — нет: корпус тогда рисуется
 // прямоугольным.
+//
+// Чистый запрос: DWM не трогает. Раньше метод сам просил DWM скруглить окно и
+// по ответу судил; теперь его зовут с горутины движка на каждую смену размера
+// и полного экрана, и запоздавший вызов ставил ROUND поверх DONOTROUND,
+// выставленного потоком окна (полноэкранное окно со скруглением). Ответ
+// складывается из того же, по чему углы ставит applyCorners (радиус,
+// развёрнутость, полный экран — атомарные), и из запомненного ею отказа DWM.
 func (w *Win32Window) RoundsCorners() bool {
 	if w.style.borderless.Load() || w.engineShadowOnly() {
 		return false
@@ -1504,10 +1567,10 @@ func (w *Win32Window) RoundsCorners() bool {
 	if w.hwnd == 0 {
 		return true
 	}
-	if w.cornerRadius <= 0 || w.maximized || w.fs.on.Load() {
+	if w.cornersFlat() {
 		return false
 	}
-	return Caps.RoundCorners && w.setDwmCorner(true)
+	return Caps.RoundCorners && !w.dwmRoundRefused.Load()
 }
 
 func (w *Win32Window) SetOnResize(fn func(w, h int))                            { w.onResize = fn }
@@ -1702,7 +1765,7 @@ func wndProc(hwnd uintptr, umsg uint32, wparam, lparam uintptr) uintptr {
 			// wparam: 2 = SIZE_MAXIMIZED, 0 = SIZE_RESTORED. Полноэкранное
 			// окно не меняет запомненное «было развёрнуто» (fullscreen_windows.go).
 			if !w.fs.on.Load() {
-				w.maximized = wparam == 2
+				w.maximized.Store(wparam == 2)
 			}
 			w.applyCorners() // регион в координатах окна — пересоздаём под новый размер
 			if w.resizing.Load() {
@@ -1833,7 +1896,7 @@ func wndProc(hwnd uintptr, umsg uint32, wparam, lparam uintptr) uintptr {
 
 		// Края важнее кнопок: полоса ресайза идёт поверх заголовка, иначе
 		// верхний край окна с кнопками было бы не ухватить.
-		edge := resizable && !w.maximized &&
+		edge := resizable && !w.maximized.Load() &&
 			(sx-int(wr.Left) < ncResizeBorder || int(wr.Right)-sx <= ncResizeBorder ||
 				sy-int(wr.Top) < ncResizeBorder || int(wr.Bottom)-sy <= ncResizeBorder)
 		if !edge {
@@ -1842,7 +1905,7 @@ func wndProc(hwnd uintptr, umsg uint32, wparam, lparam uintptr) uintptr {
 				return area
 			}
 		}
-		if !resizable || w.maximized {
+		if !resizable || w.maximized.Load() {
 			break // → DefWindowProc (HTCLIENT и т.п.)
 		}
 		left := sx-int(wr.Left) < ncResizeBorder
@@ -2325,7 +2388,10 @@ func (w *Win32Window) handleDropFiles(hDrop uintptr) {
 
 // getSystemMetrics вызывает GetSystemMetrics.
 func getSystemMetrics(index int) int {
-	proc := user32.NewProc("GetSystemMetrics")
-	ret, _, _ := proc.Call(uintptr(index))
+	ret, _, _ := procGetSystemMetrics.Call(uintptr(index))
 	return int(ret)
 }
+
+// procGetSystemMetrics — один на процесс: функцию зовут на каждое сообщение
+// мыши с абсолютными координатами при захвате указателя.
+var procGetSystemMetrics = user32.NewProc("GetSystemMetrics")

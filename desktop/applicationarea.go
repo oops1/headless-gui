@@ -329,9 +329,15 @@ func (a *ApplicationArea) layout() {
 	a.syncGrouping()
 	b := a.Bounds()
 
+	// Прежние прямоугольники живут, пока не готовы новые: refresh зовётся из
+	// горутины потребителя, и кадр, попавший между сбросом и новой раскладкой,
+	// рисовал область без кнопок — а следом перерисовывались только кнопки с
+	// изменившимся наложением, и остальные оставались стёртыми.
 	a.mu.Lock()
-	a.rects = nil
 	n := len(a.entries)
+	if b.Empty() || n == 0 {
+		a.rects = nil
+	}
 	a.mu.Unlock()
 	if b.Empty() || n == 0 {
 		return
@@ -355,6 +361,7 @@ func (a *ApplicationArea) layout() {
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.rects = nil
 
 	gap := int(a.metric(KeyTaskButtonGap))
 	ideal := int(a.metric(KeyTaskButtonWidth))

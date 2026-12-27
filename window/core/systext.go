@@ -59,6 +59,13 @@ type systemTextState struct {
 	// повторное уведомление без перемены движок не трогает.
 	applied engine.TextQuality
 	have    bool
+
+	// fan — раздача слоя движкам окна (applySystemText) и приём нового
+	// вторичного движка (adoptHostedText) идут по одному. Иначе движок
+	// диалога, уже снявший слой с движка окна, но ещё не вставший в список
+	// получателей, пропускал смену настройки ОС и оставался со старым слоем
+	// до следующей перемены. Берётся раньше mu и раньше замков движков.
+	fan sync.Mutex
 }
 
 // SetTextQualityFromSystem включает режим «текст как в системе»: слой
@@ -126,9 +133,13 @@ func (win *Window) stopSystemText() {
 // applySystemText читает настройку ОС и ставит слой движку окна и вторичным
 // движкам, если он изменился.
 func (win *Window) applySystemText() {
+	st := &win.sysText
+	// Настройку читаем уже под fan: два уведомления подряд иначе могли
+	// раздать слои в обратном порядке, и последним встал бы устаревший.
+	st.fan.Lock()
+	defer st.fan.Unlock()
 	tr := win.SystemTextRendering()
 	q := TextQualityFor(tr)
-	st := &win.sysText
 	st.mu.Lock()
 	if !st.on || (st.have && st.applied == q) {
 		st.mu.Unlock()
@@ -167,6 +178,27 @@ func (win *Window) hostedEngines() []*engine.Engine {
 		h.mu.Unlock()
 	}
 	return out
+}
+
+// adoptHostedText принимает вторичный движок окна: register ставит его в
+// список получателей слоя (стек диалогов, набор плавающих панелей — то, что
+// обходит hostedEngines), затем движок получает текстовые настройки движка
+// окна (inheritText). Оба шага — под fan, сперва запись, потом копия: смена
+// настройки ОС приходит либо раньше (копия возьмёт уже новый слой), либо
+// позже (движок в списке и получит его вместе со всеми).
+//
+// Звать НЕ с потока окна ОС: копия ждёт конца кадра движка окна
+// (Engine.CopyTextSettingsFrom берёт его замок кадра), а кадр на своей
+// горутине может ждать поток окна — выкройка окна-попапа (SetWindowRgn) с
+// чужого потока исполняется его разбором сообщений. Поток окна, вставший на
+// замке кадра, сообщений не разбирает, и оба ждали бы друг друга вечно.
+func (win *Window) adoptHostedText(eng *engine.Engine, register func()) {
+	win.sysText.fan.Lock()
+	defer win.sysText.fan.Unlock()
+	if register != nil {
+		register()
+	}
+	inheritText(eng, win)
 }
 
 // inheritText даёт вторичному движку (диалог, плавающая панель) текстовые

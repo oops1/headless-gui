@@ -43,14 +43,24 @@ type dockFloatHost struct {
 
 	mu     sync.Mutex
 	floats map[*widget.DockPane]*floatingPane
+	// down — хост снесён (teardownAll: окно закрыто). Панель, оторванная
+	// после этого обработчиком на горутине движка, окна уже не получит.
+	down bool
 }
 
 // floatingPane — одна панель, показанная в собственном окне ОС.
 type floatingPane struct {
 	pane *widget.DockPane
 
+	// Заполняются в prepare() — на горутине, оторвавшей панель: вторичный
+	// движок с настройками родителя, масштаб, логический размер окна и
+	// место панели в главном окне на момент отрыва.
+	eng    *engine.Engine
+	scale  float64
+	dw, dh int
+	bounds image.Rectangle
+
 	// Заполняются в create() (на UI-потоке).
-	eng       *engine.Engine
 	native    native.NativeWindow
 	surf      *surface
 	popupHost *popupHost
@@ -165,7 +175,9 @@ func (h *dockFloatHost) arm(p *widget.DockPane) {
 // создание окна на UI-поток (безопасно из горутины движка).
 func (h *dockFloatHost) onFloat(p *widget.DockPane) {
 	h.mu.Lock()
-	if _, exists := h.floats[p]; exists {
+	if _, exists := h.floats[p]; exists || h.down {
+		// down — окно уже закрыто и хост снесён: окно панели поднимать не для
+		// кого, а её движок остался бы в реестрах процесса навсегда.
 		h.mu.Unlock()
 		return
 	}
@@ -173,11 +185,24 @@ func (h *dockFloatHost) onFloat(p *widget.DockPane) {
 	h.floats[p] = fp
 	h.mu.Unlock()
 
+	// Вторичный движок — здесь, на горутине движка окна, а не в create:
+	// настройки текста он снимает с движка окна под его замком кадра, а
+	// потоку окна этот замок ждать нельзя (adoptHostedText).
+	if !h.prepare(fp) {
+		return // панель уже снесли (закрыли окно, вернули в док)
+	}
+	// create может и не дойти — окно ОС уничтожено, и поток окна вызов
+	// отбросил: панель с движком остаётся в наборе, и её снесёт teardownAll.
 	h.invoker().InvokeOnUIThread(func() { h.create(fp) })
 }
 
-// create строит вторичный движок и нативное окно для панели (на UI-потоке).
-func (h *dockFloatHost) create(fp *floatingPane) {
+// prepare строит вторичный движок панели и даёт ему настройки движка окна.
+// Выполняется на горутине, оторвавшей панель, — не на потоке окна.
+//
+// false — панель снесли, пока движок строился (teardown, teardownAll): он
+// остановлен здесь же, окно поднимать не нужно. Иначе teardown, прошедший
+// раньше записи движка, его не видел, и движок жил бы до выхода из процесса.
+func (h *dockFloatHost) prepare(fp *floatingPane) bool {
 	p := fp.pane
 	scale := h.parent.scale
 	if scale <= 0 {
@@ -198,7 +223,7 @@ func (h *dockFloatHost) create(fp *floatingPane) {
 	if fps <= 0 {
 		fps = 60
 	}
-	eng := engine.New(dw, dh, fps)
+	eng := newHostedEngine(dw, dh, fps)
 	if scale != 1 {
 		eng.SetScale(scale)
 	}
@@ -206,8 +231,41 @@ func (h *dockFloatHost) create(fp *floatingPane) {
 	// «без движения» стол не должен анимировать свои диалоги.
 	inheritMotionProfile(eng, h.parent)
 	// Текст — тоже: шрифты приложения, слой качества и текст «как в
-	// системе» не должны обрываться на окне диалога.
-	inheritText(eng, h.parent)
+	// системе» не должны обрываться на окне диалога. Движок встаёт в набор
+	// панелей (список получателей слоя) до копии — смена настройки ОС его не
+	// минует.
+	gone := false
+	h.parent.adoptHostedText(eng, func() {
+		h.mu.Lock()
+		if gone = fp.tornDown || h.down; !gone {
+			fp.eng, fp.scale, fp.dw, fp.dh, fp.bounds = eng, scale, dw, dh, b
+		}
+		h.mu.Unlock()
+	})
+	if gone {
+		go eng.Stop() // своей горутиной: Stop ждёт цикл движка
+		return false
+	}
+	return true
+}
+
+// create строит нативное окно для панели вокруг движка из prepare (на
+// UI-потоке).
+func (h *dockFloatHost) create(fp *floatingPane) {
+	p := fp.pane
+	h.mu.Lock()
+	eng, scale, dw, dh, b := fp.eng, fp.scale, fp.dw, fp.dh, fp.bounds
+	gone := fp.tornDown
+	h.mu.Unlock()
+	if gone || eng == nil {
+		// Панель вернули в док (или закрыли главное окно) раньше, чем окно
+		// поднялось — окно не нужно. Движок останавливаем и здесь: teardown,
+		// прошедший до prepare, его ещё не видел (повторный Stop безвреден).
+		if eng != nil {
+			go eng.Stop()
+		}
+		return
+	}
 	eng.SetResolution(dw, dh)
 	pw, ph := eng.PhysicalSize()
 
@@ -380,6 +438,7 @@ func (h *dockFloatHost) teardown(fp *floatingPane) {
 // и реестр нотификаторов; owned-окна ОС уничтожает вместе с owner'ом.
 func (h *dockFloatHost) teardownAll() {
 	h.mu.Lock()
+	h.down = true // оторванная позже панель окна уже не получит (onFloat, prepare)
 	fps := make([]*floatingPane, 0, len(h.floats))
 	for _, fp := range h.floats {
 		fps = append(fps, fp)

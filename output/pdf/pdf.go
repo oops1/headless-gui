@@ -304,6 +304,12 @@ func (w *Writer) Close() error {
 			w.err = fmt.Errorf("pdf: внутренняя ошибка: объект %d не записан", n)
 			return w.err
 		}
+		// Смещение в записи — десять цифр; одиннадцатая сдвинула бы все
+		// следующие записи, и таблица молча стала бы негодной.
+		if off > 9_999_999_999 {
+			w.err = fmt.Errorf("pdf: документ больше 10 ГБ — смещение объекта %d не помещается в таблицу ссылок", n)
+			return w.err
+		}
 		w.write(fmt.Sprintf("%010d 00000 n \n", off))
 	}
 	w.write(fmt.Sprintf("trailer\n<< /Size %d /Root 1 0 R /Info %d 0 R >>\nstartxref\n%d\n%%%%EOF\n",

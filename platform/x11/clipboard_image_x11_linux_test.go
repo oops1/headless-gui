@@ -457,6 +457,7 @@ type fakeX struct {
 	t   *testing.T
 	srv net.Conn
 	out chan []byte
+	seq uint16 // номер читаемого запроса (только у reader)
 
 	mu       sync.Mutex
 	props    map[uint32]fakeProp // свойства нашего окна (wid = 1)
@@ -503,6 +504,7 @@ func (f *fakeX) writer() {
 
 func (f *fakeX) reader() {
 	for {
+		f.seq++
 		hdr := make([]byte, 4)
 		if _, err := io.ReadFull(f.srv, hdr); err != nil {
 			return
@@ -559,7 +561,7 @@ func (f *fakeX) reply(p fakeProp, ok bool) {
 		binary.LittleEndian.PutUint32(r[16:], uint32(nitems))
 		copy(r[32:], data)
 	}
-	f.out <- r
+	f.out <- x11StampSeq(r, f.seq)
 }
 
 // nextIncrChunk кладёт следующий кусок INCR после удаления свойства.

@@ -42,7 +42,7 @@ func newArgbFakeServer(conn net.Conn) *argbFakeServer {
 
 func (s *argbFakeServer) serve() {
 	defer close(s.done)
-	for {
+	for seq := uint16(1); ; seq++ {
 		hdr := make([]byte, 4)
 		if _, err := io.ReadFull(s.conn, hdr); err != nil {
 			return
@@ -88,7 +88,7 @@ func (s *argbFakeServer) serve() {
 		default:
 			continue
 		}
-		s.conn.Write(reply)
+		s.conn.Write(x11StampSeq(reply, seq))
 	}
 }
 

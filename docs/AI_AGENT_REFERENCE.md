@@ -865,6 +865,18 @@ tw.Tree.OnNodeDrop  = func(d, target *treeview.TreeViewItem, p treeview.DropPosi
 // true from OnNodeDrop means "I handled it" — the tree moves nothing.
 tw.Tree.MoveNode(node, target, treeview.DropInside)
 
+// Selection vs. structure edits (v4.6). Removing a selected node does not drop
+// the selection at once: it is reconciled on the next row rebuild; rebuilding
+// with the same nodes keeps it silently. The resulting OnSelectedItemChanged /
+// OnSelectionChanged are fired by TreeViewWidget from the engine queue, after
+// the frame — handlers may call the engine. Only code drawing the
+// treeview.TreeView core WITHOUT TreeViewWidget needs these (UI thread, never
+// from Draw):
+tw.Tree.HasPendingSelection() bool // a selection event is waiting
+tw.Tree.FlushSelection()           // fire it now; no-op when nothing waits
+// TreeViewWidget.WantsCapture: captures the mouse on a press on the scrollbar
+// and, with CanUserDragNodes, on a node — a release outside the tree reaches it.
+
 // Dialog strings: override dlg.* directly, or alias them to your own keys.
 widget.RegisterStrings("EN", map[string]string{"dlg.cancel": "Never mind"})
 widget.AliasStrings(map[string]string{"dlg.ok": "btn.ok"})
@@ -6455,6 +6467,25 @@ main window's thread: on Windows the message queue belongs to the thread that
 created the window. On X11 and Wayland the second window has its own
 connection and gets its own pump (Wayland did not have one before).
 
+Lifetime rules:
+
+- A closed child is torn down completely — by ×, by `child.Close()` or
+  together with the opener: its engine is stopped (do NOT call `Stop` on it),
+  hosted dialogs and floating dock panes are removed, subscriptions dropped.
+  A closed `Window` cannot be reopened: create a new `Window` and a new
+  engine.
+- `OpenWindow` returns an error when the opener is not created yet (called
+  before `Run`), when the opener is closed or closing, or when the OS window
+  could not be created. It never blocks on a closed opener. On error the
+  child's engine is still the caller's to stop.
+- If the opener closes while the child is being created, the child is closed
+  and torn down by the opener's teardown and `OpenWindow` returns the error —
+  no orphan window is left on screen.
+- Closing a window closes every window it opened (children of children
+  included). Closing a child never ends the main window's `Run`.
+- Call it from an engine goroutine (widget handlers) or any other goroutine;
+  not from the window thread itself.
+
 ### Text accessibility — v3.28
 
 The content of a text field travelled to a screen reader as one string — the
@@ -10615,6 +10646,22 @@ scene pilot"). New public API, no behaviour change for existing programs.
   the last drawn frame's (or a whole frame is pending, or `AnimationNeeded`) and no frame
   is requested. The consumer answers with `RequestFrame`. The external branch of the loop
   now records `lastGen` before rendering. Never called under ticker pacing; `nil` removes.
+  v4.6 (`noteFrameNeededAfterPost`): the wake branch also calls `fn` right after posted
+  jobs when the generation moved or a whole frame is pending (no `AnimationNeeded` there),
+  at most once per frame interval; the tick does not repeat it for the same generation
+  within that interval (`neededNote`). `fn` may call `RequestFrame` itself.
+- External pacing, on-demand rendering (v4.6, `core/loop/run.go`): a requested frame is
+  skipped when the generation equals the last drawn frame's, the loop holds no unconsumed
+  damage (`damagePending`: left by a frame skipped for want of a free surface), no whole
+  frame is pending and `AnimationNeeded` is false. Before, such a request drew a whole
+  frame (empty damage is not a partial frame). Without on-demand rendering every request
+  still gives a frame.
+- `widget.StepAnimationsLive(key, now)` (v4.6, `widget/base/anim.go`, `liveStart`): the
+  step of a running loop, `now` is the process clock. An animation first stepped within
+  `startSlack` (35 ms) after `Animate`/`AnimateOwned` starts its clock at creation, so its
+  first tick already has progress; otherwise at the step, as `StepAnimations` and
+  `StepAnimationsFor` always do (tests step with synthetic time). The engine loop
+  (`loopHost.StepAnimations`) uses it.
 - `ExternalSurface.SetOpaqueRegion` reaches the blit (`widget/base/externalsurface.go`,
   `drawBuffer`; `surfaceContent.splitFor`, `subtractRect`): for a buffer with
   `opaque=false` the visible part is split into the declared rectangles (blitted with

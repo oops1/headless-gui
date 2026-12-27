@@ -232,8 +232,8 @@ func TestX11ShmBlitFallsBackWhenFallback(t *testing.T) {
 // (busy=true), x11ShmBlit не должен пытаться отправлять новый — вызывающий
 // (BlitRGBADirty) обязан сам сделать PutImage за этот кадр, без ожидания.
 func TestX11ShmBlitBusySkipsFrame(t *testing.T) {
-	shm := &x11ShmState{width: 4, height: 4, data: make([]byte, 4*4*4)}
-	shm.busy.Store(true)
+	shm := &x11ShmState{width: 4, height: 4, data: make([]byte, 4*4*4), shmseg: 7}
+	shm.busy.Store(shm.shmseg)
 	w := &X11Window{shm: shm}
 	img := newTestRGBA(4, 4)
 
@@ -253,7 +253,7 @@ func TestX11ShmBlitSizeMismatchFallsBack(t *testing.T) {
 	if w.x11ShmBlit(img, img.Bounds()) {
 		t.Fatalf("x11ShmBlit при несовпадении размеров должен вернуть false")
 	}
-	if shm.busy.Load() {
+	if shm.busy.Load() != 0 {
 		t.Fatalf("busy не должен взводиться, если кадр отклонён до отправки")
 	}
 }

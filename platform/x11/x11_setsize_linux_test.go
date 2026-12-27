@@ -282,7 +282,7 @@ func TestX11SetSize_NonPositiveIgnored(t *testing.T) {
 // отправляет его, когда окно вернулось в обычное состояние — по Restore.
 func TestX11SetSize_WhileMaximizedAppliesAfterRestore(t *testing.T) {
 	w := newSzX11(t)
-	w.maximized = true
+	w.maximized.Store(true)
 
 	w.SetSize(520, 370)
 	if got := w.srv.configures(t); len(got) != 0 {
@@ -306,7 +306,7 @@ func TestX11SetSize_WhileMaximizedAppliesAfterRestore(t *testing.T) {
 // Окно после Restore из развёрнутого: SetSize идёт обычным путём.
 func TestX11SetSize_AfterRestore(t *testing.T) {
 	w := newSzX11(t)
-	w.maximized = true
+	w.maximized.Store(true)
 	w.width, w.height = 1920, 1080 // размер развёрнутого окна
 
 	w.Restore()

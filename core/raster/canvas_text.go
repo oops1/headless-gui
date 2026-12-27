@@ -30,6 +30,7 @@ func (c *Canvas) addFallbackFontFile(path string) bool {
 		return false
 	}
 	c.fallbacks = append(c.fallbacks, fb)
+	c.shaper.DropLayouts() // см. AddFallbackFont
 	c.fontRev.Add(1)
 	return true
 }

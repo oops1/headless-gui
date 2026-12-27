@@ -42,7 +42,14 @@ func (e *Engine) recordFontLocked(op fontOp) {
 		if o.fallback != op.fallback {
 			continue
 		}
-		if (op.fallback && &o.data[0] == &op.data[0]) || (!op.fallback && o.name == op.name) {
+		if op.fallback && &o.data[0] == &op.data[0] {
+			// Запасной шрифт уже в цепочке, и действует его первое вхождение:
+			// запись остаётся на своём месте. Перенос в конец менял бы порядок
+			// цепочки у движка, который получит журнал (диалог в своём окне
+			// рисовал бы руну другим шрифтом, чем главное окно).
+			return
+		}
+		if !op.fallback && o.name == op.name {
 			e.fontOps = slices.Delete(e.fontOps, i, i+1)
 			break
 		}
@@ -75,6 +82,11 @@ func (e *Engine) CopyTextSettingsFrom(src *Engine) {
 	src.frameMu.Unlock()
 
 	e.frameMu.Lock()
+	// Копировать нечего — нечего и сбрасывать: ревизия замеров общая на
+	// процесс, и каждое открытие диалога в своём окне заставляло бы главное
+	// окно перемерить весь текст.
+	changed := len(ops) > 0 || def != "" || dpi != e.userDPI || pinned ||
+		q != e.canvas.DefaultFont().Quality()
 	for _, op := range ops {
 		if op.fallback {
 			if e.canvas.AddFallbackFont(op.data) {
@@ -97,6 +109,9 @@ func (e *Engine) CopyTextSettingsFrom(src *Engine) {
 		e.setSubpixelLocked(sub)
 	}
 	e.frameMu.Unlock()
+	if !changed {
+		return
+	}
 	widget.BumpTextMetricsRev() // замеры шрифтами движка устарели
 	e.Invalidate()
 }

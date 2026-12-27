@@ -151,6 +151,17 @@ type TreeView struct {
 	flatCache []flatItem
 	flatIndex map[*TreeViewItem]int
 
+	// selStale — из дерева убирали узлы: выделение сверяется со структурой
+	// при пересборке списка строк. selPending — события этой сверки, ждущие
+	// выхода из-под замка (selection.go).
+	selStale   bool
+	selPending *selNotice
+	// goneCache — ответ selectionGoneLocked, посчитанный для чтения
+	// выделения; goneValid сбрасывает любая правка структуры (всюду, где
+	// ставится dirty) и смена набора.
+	goneCache map[*TreeViewItem]bool
+	goneValid bool
+
 	// ── Точечная инвалидация (damage) ────────────────────────────────────
 	// Обработчики ввода накапливают сюда изменившиеся АБСОЛЮТНЫЕ строки;
 	// обёртка (widget.TreeViewWidget) забирает их через TakeDirty и делает
@@ -218,8 +229,19 @@ func New() *TreeView {
 
 // ─── Widget interface ──────────────────────────────────────────────────────
 
-func (tv *TreeView) Bounds() image.Rectangle     { return tv.bounds }
-func (tv *TreeView) SetBounds(r image.Rectangle) { tv.bounds = r; tv.InvalidateLayout() }
+func (tv *TreeView) Bounds() image.Rectangle { return tv.bounds }
+
+// SetBounds задаёт границы дерева. Те же границы повторно — не событие:
+// контейнеры зовут SetBounds на каждом проходе раскладки, и пометка «список
+// видимых узлов устарел» на каждом из них заставляла пересобирать его заново
+// при первом же движении мыши, хотя в дереве ничего не менялось.
+func (tv *TreeView) SetBounds(r image.Rectangle) {
+	if r == tv.bounds {
+		return
+	}
+	tv.bounds = r
+	tv.InvalidateLayout()
+}
 
 // ─── Batch update (двойная буферизация) ────────────────────────────────────
 
@@ -238,7 +260,7 @@ func (tv *TreeView) EndUpdate() {
 	tv.mu.Lock()
 	defer tv.mu.Unlock()
 	tv.updating = false
-	tv.dirty = true
+	tv.dirty, tv.goneValid = true, false
 }
 
 // IsUpdating возвращает true, если отрисовка приостановлена.
@@ -254,10 +276,10 @@ func (tv *TreeView) IsUpdating() bool {
 func (tv *TreeView) AddRoot(item *TreeViewItem) {
 	tv.mu.Lock()
 	defer tv.mu.Unlock()
-	item.depth = 0
+	item.updateDepthRecursive(0)
 	item.setOwnerRecursive(tv)
 	tv.roots = append(tv.roots, item)
-	tv.dirty = true
+	tv.dirty, tv.goneValid = true, false
 }
 
 // Roots возвращает копию списка корневых узлов.
@@ -276,11 +298,12 @@ func (tv *TreeView) ClearRoots() {
 	for _, r := range tv.roots {
 		r.setOwnerRecursive(nil)
 	}
+	clear(tv.roots) // срез нулевой длины не должен держать удалённые узлы
 	tv.roots = tv.roots[:0]
-	tv.selectedItem = nil
+	tv.forgetSelectionLocked(nil)
 	tv.scrollY = 0
 	tv.hoverIdx = -1
-	tv.dirty = true
+	tv.dirty, tv.goneValid = true, false
 }
 
 // SetRoots заменяет все корневые узлы.
@@ -293,13 +316,15 @@ func (tv *TreeView) SetRoots(items []*TreeViewItem) {
 	tv.roots = make([]*TreeViewItem, len(items))
 	copy(tv.roots, items)
 	for _, item := range tv.roots {
-		item.depth = 0
+		item.updateDepthRecursive(0)
 		item.setOwnerRecursive(tv)
 	}
-	tv.selectedItem = nil
+	// Узлы, оставшиеся в дереве (те же корни в новом порядке), отметку
+	// сохраняют; остальных в наборе быть не должно.
+	tv.forgetSelectionLocked(tv.rootOfLocked)
 	tv.scrollY = 0
 	tv.hoverIdx = -1
-	tv.dirty = true
+	tv.dirty, tv.goneValid = true, false
 }
 
 // ─── ItemsSource (Data Binding) ────────────────────────────────────────────
@@ -318,7 +343,7 @@ func (tv *TreeView) SetItemsSource(oc *datagrid.ObservableCollection) {
 	}
 	tv.itemsSourceSub = 0
 	tv.itemsSource = oc
-	tv.dirty = true
+	tv.dirty, tv.goneValid = true, false
 
 	// Подписываемся на изменения
 	if oc != nil {
@@ -334,7 +359,7 @@ func (tv *TreeView) SetItemTemplate(tmpl *HierarchicalDataTemplate) {
 	tv.mu.Lock()
 	defer tv.mu.Unlock()
 	tv.itemTemplate = tmpl
-	tv.dirty = true
+	tv.dirty, tv.goneValid = true, false
 }
 
 // rebuildFromItemsSource пересоздаёт дерево из ItemsSource (с блокировкой).
@@ -355,7 +380,11 @@ func (tv *TreeView) rebuildFromItemsSourceLocked() {
 	for _, r := range tv.roots {
 		r.setOwnerRecursive(nil)
 	}
+	clear(tv.roots)
 	tv.roots = tv.roots[:0]
+	// Узлы строятся заново: прежние, оставшись в наборе выбранных, держали бы
+	// в памяти всё старое дерево и отдавались бы приложению как выбранные.
+	tv.forgetSelectionLocked(nil)
 
 	items := tv.itemsSource.Items()
 	// Состояние сборки одно на всю перестройку: путь очищается при выходе из
@@ -366,7 +395,7 @@ func (tv *TreeView) rebuildFromItemsSourceLocked() {
 		item := tv.buildItemFromData(dataObj, tmpl, 0, st)
 		tv.roots = append(tv.roots, item)
 	}
-	tv.dirty = true
+	tv.dirty, tv.goneValid = true, false
 }
 
 // ─── Построение дерева из данных ───────────────────────────────────────────
@@ -484,6 +513,9 @@ func (tv *TreeView) buildItemFromData(dataObj interface{}, tmpl *HierarchicalDat
 func (tv *TreeView) SelectedItem() *TreeViewItem {
 	tv.mu.Lock()
 	defer tv.mu.Unlock()
+	if it := tv.selectedItem; it != nil && tv.selectionGoneCachedLocked()[it] {
+		return nil // узел убрали из дерева; набор сверится при пересборке строк
+	}
 	return tv.selectedItem
 }
 
@@ -523,7 +555,7 @@ func (tv *TreeView) ExpandItem(item *TreeViewItem) {
 	// Пользовательский обработчик вызывается уже без лока.
 	tv.mu.Lock()
 	item.Expanded = true
-	tv.dirty = true
+	tv.dirty, tv.goneValid = true, false
 	tv.mu.Unlock()
 	if tv.OnExpanded != nil {
 		tv.OnExpanded(ExpandedEvent{Item: item})
@@ -537,7 +569,7 @@ func (tv *TreeView) CollapseItem(item *TreeViewItem) {
 	}
 	tv.mu.Lock()
 	item.Expanded = false
-	tv.dirty = true
+	tv.dirty, tv.goneValid = true, false
 	tv.mu.Unlock()
 	if tv.OnCollapsed != nil {
 		tv.OnCollapsed(CollapsedEvent{Item: item})
@@ -568,7 +600,29 @@ func (tv *TreeView) IsFocused() bool   { return tv.focused }
 // Список кэшируется и пересобирается только когда модель менялась (dirty).
 // Кэш читается и пишется под tv.mu — тем же локом, что защищает roots, —
 // поэтому одновременные Draw и обработка ввода не гонятся за него.
+//
+// Это путь ВВОДА и программной смены выделения: отложенные сверкой события
+// рассылаются здесь же. Отрисовке сюда нельзя — см. visibleNodesQuiet.
 func (tv *TreeView) visibleNodes() []flatItem {
+	tv.mu.Lock()
+	flat := tv.visibleNodesLocked()
+	pending := tv.selPending != nil
+	tv.mu.Unlock()
+	if pending {
+		tv.fireSelPending() // пересборка убрала из выделения ушедшие узлы
+	}
+	return flat
+}
+
+// visibleNodesQuiet — тот же список без рассылки событий: для отрисовки и
+// расчётов прокрутки, которые она зовёт.
+//
+// Кадр рисуется под замком кадра движка, и обработчик выделения, позвавший
+// оттуда метод движка с тем же замком (показать диалог, сменить тему,
+// попросить кадр), повис бы навсегда. Событие сверки остаётся ждать в
+// selPending: его разошлёт ближайший ввод или владелец дерева вне кадра
+// (HasPendingSelection, FlushSelection).
+func (tv *TreeView) visibleNodesQuiet() []flatItem {
 	tv.mu.Lock()
 	defer tv.mu.Unlock()
 	return tv.visibleNodesLocked()
@@ -595,6 +649,9 @@ func (tv *TreeView) visibleNodesLocked() []flatItem {
 	tv.flatCache = result
 	tv.flatIndex = idx
 	tv.dirty = false
+	if tv.selStale {
+		tv.pruneSelectionLocked()
+	}
 	return result
 }
 
@@ -604,9 +661,13 @@ func (tv *TreeView) visibleNodesLocked() []flatItem {
 // TreeView/TreeViewItem — например прямой записью в публичное поле
 // item.Expanded или item.Children. Методы (AddRoot, SetRoots, AddChild,
 // ExpandItem, …) помечают кэш сами.
+//
+// Без него устаревшим может быть и чтение выделения: узел, возвращённый
+// прямой записью в Children, SelectedItem, SelectedItems и IsItemSelected не
+// отдают до этого вызова или ближайшей пересборки строк.
 func (tv *TreeView) InvalidateLayout() {
 	tv.mu.Lock()
-	tv.dirty = true
+	tv.dirty, tv.goneValid = true, false
 	tv.mu.Unlock()
 }
 
@@ -642,7 +703,8 @@ func (tv *TreeView) iconSz() int {
 
 // totalVisibleHeight возвращает полную высоту содержимого (для скроллбара).
 func (tv *TreeView) totalVisibleHeight() int {
-	flat := tv.visibleNodes()
+	// Без рассылки событий: высоту спрашивает и отрисовка (полоса прокрутки).
+	flat := tv.visibleNodesQuiet()
 	return len(flat) * tv.itemH()
 }
 

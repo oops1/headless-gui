@@ -172,3 +172,78 @@ func TestWlParseStates(t *testing.T) {
 		}
 	}
 }
+
+// TestWlString — строки событий: целые читаются как раньше, обрезанные и
+// битые не роняют разбор.
+func TestWlString(t *testing.T) {
+	good := newWlMsg(1, 0).putUint(7).putString("wl_seat").putUint(5).bytes()[8:]
+	s, off := wlString(good, 4)
+	if s != "wl_seat" || off != 16 {
+		t.Fatalf("целая строка: %q, off=%d; ждали \"wl_seat\", 16", s, off)
+	}
+	if v := binary.LittleEndian.Uint32(good[off : off+4]); v != 5 {
+		t.Fatalf("поле за строкой: %d, ждали 5", v)
+	}
+	// Пустая строка (длина 0) и строка из одного NUL.
+	if s, off := wlString([]byte{0, 0, 0, 0}, 0); s != "" || off != 4 {
+		t.Fatalf("длина 0: %q, off=%d", s, off)
+	}
+	if s, off := wlString([]byte{1, 0, 0, 0, 0, 0, 0, 0}, 0); s != "" || off != 8 {
+		t.Fatalf("один NUL: %q, off=%d", s, off)
+	}
+
+	huge := []byte{0xFF, 0xFF, 0xFF, 0xFF, 'a', 'b', 'c', 0}
+	bad := []struct {
+		name string
+		b    []byte
+		off  int
+	}{
+		{"пустое тело", nil, 0},
+		{"нет места под длину", []byte{1, 2, 3}, 0},
+		{"смещение за концом", good, len(good) + 4},
+		{"отрицательное смещение", good, -4},
+		{"длина больше тела", []byte{9, 0, 0, 0, 'a', 'b', 'c', 0}, 0},
+		{"длина 4 ГБ", huge, 0},
+		{"тело обрезано посреди строки", good[:9], 4},
+	}
+	for _, c := range bad {
+		s, off := wlString(c.b, c.off)
+		if s != "" || off != len(c.b) {
+			t.Errorf("%s: %q, off=%d; ждали пустую строку и off=%d", c.name, s, off, len(c.b))
+		}
+	}
+	// Строка без выравнивания в конце тела: смещение не выходит за тело.
+	if s, off := wlString([]byte{2, 0, 0, 0, 'x', 0}, 0); s != "x" || off != 6 {
+		t.Fatalf("без выравнивания: %q, off=%d", s, off)
+	}
+}
+
+// TestWlRetiredSet — снятые источники: помнятся до подтверждения удаления, и
+// список не растёт без предела.
+func TestWlRetiredSet(t *testing.T) {
+	var s wlRetiredSet
+	if s.has(5) {
+		t.Fatal("пустой список знает источник")
+	}
+	s.add(0) // нулевой id — «источника нет»
+	s.add(5)
+	s.add(5)
+	s.add(6)
+	if s.has(0) || !s.has(5) || !s.has(6) || len(s.ids) != 2 {
+		t.Fatalf("после add: %v", s.ids)
+	}
+	s.remove(5)
+	s.remove(77) // чужой id — no-op
+	if s.has(5) || !s.has(6) {
+		t.Fatalf("после remove: %v", s.ids)
+	}
+	for id := uint32(100); id < 100+2*wlRetiredMax; id++ {
+		s.add(id)
+	}
+	if len(s.ids) != wlRetiredMax {
+		t.Fatalf("список вырос до %d, предел %d", len(s.ids), wlRetiredMax)
+	}
+	if s.has(6) || !s.has(100+2*wlRetiredMax-1) {
+		t.Fatal("сверх предела должен забываться самый старый")
+	}
+}

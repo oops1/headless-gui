@@ -235,6 +235,7 @@ func (t *TextInput) SetText(text string) {
 		t.wipeHistory()
 	}
 	t.runes = runes
+	t.ime.clear() // диапазон композиции указывал в прежний текст
 	t.caretPos = len(runes)
 	t.selStart = -1
 	t.scrollX = 0

@@ -273,6 +273,9 @@ func (c *Canvas) AddFallbackFont(ttfData []byte) bool {
 		return false
 	}
 	c.fallbacks = append(c.fallbacks, hgtext.NewReadyFallback(fc))
+	// Раскладки, сложенные до этого шрифта, помнят «глифа нет»: строка на
+	// письменности, которую он принёс, осталась бы пустой и неверно измеренной.
+	c.shaper.DropLayouts()
 	c.fontRev.Add(1)
 	return true
 }
@@ -1506,7 +1509,10 @@ func (c *Canvas) DrawImageScaled(src image.Image, x, y, w, h int) {
 		}
 	}
 	tmp := c.scaledFor(src, pw, ph)
-	c.blitOver(dstRect, tmp, offset)
+	// Непрозрачный источник непрозрачен и после масштабирования: смешивать
+	// его с холстом незачем (обои 2560×1440 в 1920×1080 — 7,5 мс на кадр
+	// смешиванием против 0,6 мс копированием).
+	c.blitImage(dstRect, tmp, offset, opaque)
 }
 
 // scaledFor возвращает src, масштабированный до pw×ph физических пикселей.

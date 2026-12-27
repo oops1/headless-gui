@@ -1095,6 +1095,27 @@ tw.Tree.CollapseItem(item)
 tw.Tree.ToggleExpand(item)
 ```
 
+Selection and structure edits. Removing a selected node (`SetRoots`,
+`ClearRoots`, editing `Children`) does not drop the selection at once: the
+reconciliation is deferred to the next row rebuild (draw, input, query).
+Rebuilding with the same nodes keeps the selection and fires nothing. If the
+node is gone, it leaves the set, and `OnSelectedItemChanged` /
+`OnSelectionChanged` arrive after the frame, from the engine queue — the
+handler may call the engine and show dialogs. Before the reconciliation
+`SelectedItem`, `SelectedItems` and `IsItemSelected` already skip removed nodes.
+
+`TreeViewWidget` delivers these events itself. Two methods are for code that
+draws the `treeview.TreeView` core without it (v4.6):
+
+```go
+tw.Tree.HasPendingSelection() bool // a selection event is waiting to be fired
+tw.Tree.FlushSelection()           // fire it now; a no-op when nothing waits
+```
+
+Call `FlushSelection` on the UI thread outside frame drawing (drawing runs
+under the frame lock, and a handler calling the engine would hang). Without the
+call the event arrives on the next input.
+
 Events:
 
 ```go
@@ -1138,6 +1159,11 @@ tw.Tree.SetItemsSource(coll)
 Keyboard: ↑/↓ navigation, ←/→ collapse/expand and parent/child traversal, Home/End, PageUp/PageDown, Enter/Space toggle + invoke.
 
 Mouse: click to select, double-click to expand/collapse, click arrow zone to toggle.
+
+Mouse capture (v4.6): `TreeViewWidget.WantsCapture` takes the mouse on a press
+on the scrollbar and — with `CanUserDragNodes` — on a node, so a release outside
+the tree still reaches it: the thumb does not stick to the cursor, and a node is
+not dropped the next time the mouse enters the tree.
 
 In XAML:
 
@@ -1895,6 +1921,34 @@ too, or its engine would keep running and its OS window would stay on screen.
 
 `OpenWindow` may be called from anywhere, including a button handler:
 creating the window is marshalled to the right thread by itself.
+
+A closed second window is torn down completely — by the × button, by its own
+`Close` or together with the main window, it makes no difference: its engine
+is stopped (do not call `Stop` yourself), dialogs and floating panes in their
+own OS windows are removed, subscriptions are dropped. It cannot be opened
+again: a new window needs a new `Window` and a new engine.
+
+```go
+// A window "on demand": a new one every time.
+openSettings := func() {
+    eng := engine.New(600, 400, 30)
+    eng.SetRoot(buildSettingsUI())
+    eng.Start()
+    if err := win.OpenWindow(window.New(eng, "Settings")); err != nil {
+        eng.Stop() // the window did not open — stop the engine yourself
+    }
+}
+```
+
+`OpenWindow` returns an error in three cases: the opening window has not been
+created yet (a call before `Run`), it is already closed or closing, or the OS
+window could not be created. On a closed window the call does not wait and
+answers with the error at once. If the opening window closed while the second
+one was being created, the second one is not left behind: it is closed and
+torn down, and `OpenWindow` returns the error.
+
+A second window can open a third the same way; closing a window closes every
+window it opened.
 
 **Title and closing.** The title changes on the fly — both in the strip the
 engine draws and in the taskbar:
@@ -5661,6 +5715,16 @@ eng.SetOnFrameNeeded(func() {   // there is something to draw and no frame is re
 The call comes on the engine's goroutine, at most once per frame interval, and
 repeats while the damage is undrawn and no frame is requested: answer at once
 or later, when a buffer frees up. Under ticker pacing there is no call.
+
+Since v4.6 the call about damage declared by a posted job (`Post`: input, a
+hover) comes right after that job rather than on the next tick, so the answer
+to input does not wait up to a whole frame interval. A frame requested when
+nothing has changed since the last one is not produced under on-demand
+rendering: asking for a frame "just in case" costs nothing. An animation made a
+moment ago runs, in a running engine, from the moment it was made rather than
+from its first step: its very first step is visible. A loop of your own on top
+of `widget.StepAnimationsFor` gets the same from
+`widget.StepAnimationsLive(key, time.Now())`.
 
 #### A whole frame on request (v4.3)
 

@@ -66,6 +66,9 @@ type TextBox struct {
 	// хранится прямо в тексте: так его видно без правок в отрисовке, а
 	// раскладка строк считается с учётом набранного.
 	ime imeState
+	// imeCutSel — идущая композиция заместила выделение: текст уже изменён,
+	// и если набор отменят, об этом всё равно надо сообщить OnChange.
+	imeCutSel bool
 
 	// История правок (textbox_undo.go): хранятся замены, а не снимки текста.
 	undoStack []tbUndoEntry
@@ -158,7 +161,7 @@ type tbLayoutKey struct {
 	// ms — измеритель владельца дерева, которым посчитана раскладка
 	// (owner_services.go): поле, перенесённое в другой движок, раскладывается
 	// заново.
-	ms *base.MeasureSet
+	ms   *base.MeasureSet
 	fs   float64
 	font string
 	tab  int // табуляция в пробелах; 0 — табстопов нет
@@ -198,6 +201,8 @@ func (t *TextBox) SetText(text string) {
 		t.resetUndo()
 	}
 	t.runes = runes
+	t.ime.clear() // диапазон композиции указывал в прежний текст
+	t.imeCutSel = false
 	t.caret = len(runes)
 	t.selAnchor = -1
 	t.scrollY = 0
@@ -655,11 +660,30 @@ func (t *TextBox) wrapParagraph(start, end, maxW int, fs float64) {
 
 // firstOverflow — первая руна из [from, end), где префикс от lineStart шире
 // maxW; end — влезает весь остаток. Ширина не убывает — делим пополам.
+//
+// Границу поиска сначала нащупываем удвоением шага от from. Раньше поиск
+// начинался с замера всего остатка абзаца и его середины — на каждой строке:
+// абзац в сто тысяч символов (минифицированный JSON, строка лога) мерился
+// целиком тысячи раз, квадрат от длины абзаца. Теперь замеры одной строки
+// не длиннее пары её длин.
 func (t *TextBox) firstOverflow(lineStart, from, end, maxW int, fs float64) int {
-	if t.measureRange(lineStart, end, fs) <= maxW {
-		return end
+	over := func(i int) bool { return t.measureRange(lineStart, i+1, fs) > maxW }
+	lo, hi := from, end
+	for step := 32; from+step < end; step *= 2 {
+		if over(from + step) {
+			hi = from + step
+			break
+		}
+		lo = from + step + 1
 	}
-	lo, hi := from, end-1
+	if hi == end {
+		// Удвоение дошло до конца абзаца, не встретив переполнения: остаток
+		// сравним с уже проверенным куском, и замер его целиком недорог.
+		if !over(end - 1) {
+			return end
+		}
+		hi = end - 1
+	}
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
 		if t.measureRange(lineStart, mid+1, fs) > maxW {

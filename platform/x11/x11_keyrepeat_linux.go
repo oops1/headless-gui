@@ -31,10 +31,16 @@ import "time"
 const x11RepeatPeek = 2 * time.Millisecond
 
 // x11KeyState — состояние клавиш и заглянутого вперёд события. Принадлежит
-// горутине, читающей события окна, и блокировок не имеет.
+// горутине, читающей события окна; down блокировок не имеет.
+//
+// pend — 32-байтовый заголовок пакета, прочитанный при заглядывании, но ещё не
+// разобранный; хвост пакета (GenericEvent, ответ) остаётся в сокете следующим.
+// Забирает его тот, кто читает поток первым: readEvent или ожидание ответа
+// (x11ReadPacket) — иначе запрос-ответ из обработчика отпускания клавиши
+// принял бы хвост за пакеты. pend и hasPend — под awMu окна.
 type x11KeyState struct {
 	down    [256]bool // клавиша (по коду) сейчас нажата
-	pend    [32]byte  // событие, прочитанное при заглядывании, но ещё не обработанное
+	pend    [32]byte
 	hasPend bool
 }
 
@@ -72,23 +78,38 @@ func isX11RepeatPair(release, press []byte) bool {
 // KeyPress, не отдаётся — вместо него возвращается само KeyPress. false —
 // соединение закрыто или сломано.
 func (w *X11Window) readEvent(buf []byte) bool {
-	if w.keys.hasPend {
-		copy(buf, w.keys.pend[:])
-		w.keys.hasPend = false
-	} else if !w.readFull(buf) {
+	if !w.x11ReadPacket(buf) {
 		return false
 	}
 	if buf[0]&0x7F != 3 { // не KeyRelease — заглядывать не за чем
 		return true
 	}
-	if !w.peekEvent(w.keys.pend[:], x11RepeatPeek) {
+	var next [32]byte
+	if !w.peekEvent(next[:], x11RepeatPeek) {
 		return true
 	}
-	if isX11RepeatPair(buf, w.keys.pend[:]) {
-		copy(buf, w.keys.pend[:]) // отпускание проглочено, дальше пойдёт повтор
+	if isX11RepeatPair(buf, next[:]) {
+		copy(buf, next[:]) // отпускание проглочено, дальше пойдёт повтор
 		return true
 	}
-	w.keys.hasPend = true // другое событие: обработается следующим вызовом
+	// Другой пакет: его разберёт следующий, кто читает поток, — этот же цикл
+	// или ожидание ответа, начатое обработчиком отпускания.
+	w.awMu.Lock()
+	w.keys.pend, w.keys.hasPend = next, true
+	w.awMu.Unlock()
+	return true
+}
+
+// x11TakePend отдаёт в hdr заголовок пакета, отложенный заглядыванием, если он
+// есть.
+func (w *X11Window) x11TakePend(hdr []byte) bool {
+	w.awMu.Lock()
+	defer w.awMu.Unlock()
+	if !w.keys.hasPend {
+		return false
+	}
+	copy(hdr, w.keys.pend[:])
+	w.keys.hasPend = false
 	return true
 }
 

@@ -212,6 +212,17 @@ func (d *Dispatcher) frameOffsetOf(w widget.Widget) image.Point {
 	return image.Point{}
 }
 
+// inTree сообщает, лежит ли виджет w в дереве или в открытой модалке — среди
+// того, что отдают Children. Обходит дерево: для редких событий.
+func (d *Dispatcher) inTree(w widget.Widget) bool {
+	for _, r := range d.treeRoots() {
+		if _, ok := frameOffsetIn(r, w, image.Point{}, 0); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // screenBoundsOf — границы виджета в экранных координатах (для инвалидации).
 func (d *Dispatcher) screenBoundsOf(w widget.Widget) image.Rectangle {
 	return w.Bounds().Sub(d.frameOffsetOf(w))

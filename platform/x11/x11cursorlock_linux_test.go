@@ -45,6 +45,7 @@ type xlfServer struct {
 	grabStatus  byte // статус ответа GrabPointer
 
 	pendingErr bool
+	errSeq     uint16 // номер отвергнутого запроса: его несёт ошибка
 }
 
 func xlfPair(t *testing.T) (client, server net.Conn) {
@@ -74,7 +75,7 @@ func (s *xlfServer) write(b []byte) {
 }
 
 func (s *xlfServer) serve() {
-	for {
+	for seq := uint16(1); ; seq++ {
 		hdr := make([]byte, 4)
 		if _, err := io.ReadFull(s.conn, hdr); err != nil {
 			return
@@ -114,7 +115,7 @@ func (s *xlfServer) serve() {
 			}
 			reply = xrFormatsReply(formats...)
 		case req[0] == xlfRenderMajor && req[1] == renderMinorCreateCursor:
-			s.pendingErr = s.renderErr
+			s.pendingErr, s.errSeq = s.renderErr, seq
 			continue
 		case req[0] == xlfXIMajor && req[1] == xiMinorQueryVersion:
 			binary.LittleEndian.PutUint16(reply[8:], 2)
@@ -125,7 +126,7 @@ func (s *xlfServer) serve() {
 			if s.pendingErr {
 				e := make([]byte, 32)
 				e[1] = 11 // BadAlloc
-				s.write(e)
+				s.write(x11StampSeq(e, s.errSeq))
 				s.pendingErr = false
 			}
 		case req[0] == 25: // SendEvent: сервер доставляет событие получателю
@@ -136,7 +137,7 @@ func (s *xlfServer) serve() {
 		default:
 			continue
 		}
-		s.write(reply)
+		s.write(x11StampSeq(reply, seq))
 	}
 }
 

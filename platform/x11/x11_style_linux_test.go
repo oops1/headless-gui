@@ -432,11 +432,11 @@ func TestX11Position_MoveTo(t *testing.T) {
 	if x, y, ok := w.ScreenPosition(); !ok || x != 150 || y != 120 {
 		t.Fatalf("ScreenPosition = %d, %d, %v", x, y, ok)
 	}
-	w.maximized = true
+	w.maximized.Store(true)
 	if w.MoveTo(1, 1) {
 		t.Error("MoveTo у развёрнутого окна = true")
 	}
-	w.maximized = false
+	w.maximized.Store(false)
 	w.act.minimized.Store(true)
 	if w.MoveTo(1, 1) {
 		t.Error("MoveTo у свёрнутого окна = true")

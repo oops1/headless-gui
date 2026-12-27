@@ -436,7 +436,10 @@ func atspiBusAddress() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("a11y: org.a11y.Bus.GetAddress: %w", err)
 	}
-	addr, _ := reply.Body[0].(string)
+	var addr string
+	if len(reply.Body) > 0 {
+		addr, _ = reply.Body[0].(string)
+	}
 	if addr == "" {
 		return "", fmt.Errorf("a11y: пустой адрес шины доступности")
 	}
@@ -847,7 +850,7 @@ func (b *atspiBridge) cacheItem(v *a11yView, id int32) dbus.Struct {
 	return dbus.Struct{Fields: []any{
 		b.ref(id),
 		b.ref(atspiAppID),
-		b.parentRef(id, node),
+		b.parentRef(v, id, node),
 		index,
 		int32(len(node.Children)),
 		b.interfacesOf(id, node),
@@ -869,7 +872,7 @@ func (b *atspiBridge) handleProps(msg *dbus.Message, v *a11yView, id int32, node
 			case "Description":
 				return dbus.Variant{Sig: "s", Val: node.Info.Description}, true
 			case "Parent":
-				return dbus.Variant{Sig: "(so)", Val: b.parentRef(id, node)}, true
+				return dbus.Variant{Sig: "(so)", Val: b.parentRef(v, id, node)}, true
 			case "ChildCount":
 				return dbus.Variant{Sig: "i", Val: int32(len(node.Children))}, true
 			case "Locale":
@@ -1018,7 +1021,10 @@ func (b *atspiBridge) handleAccessible(msg *dbus.Message, v *a11yView, id int32,
 	case "GetRoleName", "GetLocalizedRoleName":
 		return &dbus.Reply{Sig: "s", Body: []any{atspiRoleName(b.roleOf(id, node))}}
 	case "GetState":
-		states := atspiStateSet(node.Info, snap.Focus == id)
+		// Focus — номер узла в снимке, id — устойчивый: сравниваются через v.id
+		// (как в cacheItem), иначе после первой перестройки дерева фокус
+		// доставался чужому узлу.
+		states := atspiStateSet(node.Info, v.id(snap.Focus) == id)
 		return &dbus.Reply{Sig: "au", Body: []any{states}}
 	case "GetAttributes":
 		attrs := map[string]string{"toolkit": "headless-gui"}
@@ -1191,14 +1197,19 @@ func atspiActionIndex(msg *dbus.Message) int32 {
 
 // parentRef — ссылка на родителя: у приложения это рабочий стол реестра,
 // у окна — приложение, у прочих — узел-родитель снимка.
-func (b *atspiBridge) parentRef(id int32, node *a11yNode) dbus.Struct {
+func (b *atspiBridge) parentRef(v *a11yView, id int32, node *a11yNode) dbus.Struct {
 	switch {
 	case id == atspiAppID:
 		return dbus.Struct{Fields: []any{atspiRegistryName, dbus.ObjectPath(atspiRootPath)}}
 	case id == a11yRootID || node.Parent < 0:
 		return b.ref(atspiAppID)
 	}
-	return b.ref(node.Parent)
+	// node.Parent — номер в снимке, а ссылка строится по устойчивому id.
+	pid := v.id(node.Parent)
+	if pid < 0 {
+		return b.ref(atspiAppID)
+	}
+	return b.ref(pid)
 }
 
 // roleOf — роль узла; синтетический корень — приложение.

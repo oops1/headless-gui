@@ -239,7 +239,7 @@ func (w *X11Window) LowerWindow() bool {
 // MoveTo реализует native.Positioner. У развёрнутого, свёрнутого и
 // полноэкранного окна место задаёт менеджер — false.
 func (w *X11Window) MoveTo(x, y int) bool {
-	if !w.alive() || w.fs.on.Load() || w.maximized || w.act.minimized.Load() {
+	if !w.alive() || w.fs.on.Load() || w.maximized.Load() || w.act.minimized.Load() {
 		return false
 	}
 	w.SetPosition(x, y)

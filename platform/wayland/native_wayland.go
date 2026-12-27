@@ -245,6 +245,17 @@ type WaylandWindow struct {
 	poolW    int
 	poolH    int
 
+	// blitMu — общий замок блита и пересоздания пула. Блит пишет в отображённую
+	// память пула (shmData), а destroyPool снимает отображение: при закрытии —
+	// из горутины приложения, пока насос кадров ещё может быть в блите. Запись
+	// в снятую память роняла процесс (SIGSEGV), как было и в X11 (x11shm.go).
+	// Порядок замков: blitMu → mu.
+	blitMu sync.Mutex
+
+	// retired — наши wl_data_source, которым уже отправлен destroy
+	// (waylandwire.go): send для такого источника ещё может быть в пути.
+	retired wlRetiredSet
+
 	// bufRelease будит блит при wl_buffer.release; dirtyTrack сводит области.
 	bufRelease chan struct{}
 	dirtyTrack wlDirtyTracker
@@ -564,6 +575,9 @@ func (w *WaylandWindow) readEvent() (uint32, uint16, []byte, error) {
 	word := binary.LittleEndian.Uint32(hdr[4:8])
 	opcode := uint16(word & 0xFFFF)
 	size := int(word >> 16)
+	if size < 8 {
+		return 0, 0, nil, fmt.Errorf("wayland: сообщение короче заголовка (%d байт)", size)
+	}
 	body := make([]byte, size-8)
 	got := 0
 	for got < len(body) {
@@ -599,18 +613,6 @@ func (w *WaylandWindow) takeFD() int {
 	fd := w.rxFDs[0]
 	w.rxFDs = w.rxFDs[1:]
 	return fd
-}
-
-// wlString читает строку из тела события; возвращает строку и новый offset.
-func wlString(b []byte, off int) (string, int) {
-	n := int(binary.LittleEndian.Uint32(b[off : off+4]))
-	off += 4
-	s := ""
-	if n > 0 {
-		s = string(b[off : off+n-1]) // без NUL
-	}
-	off += (n + 3) &^ 3
-	return s, off
 }
 
 // ─── NativeWindow: Create / RunEventLoop ────────────────────────────────────
@@ -842,17 +844,29 @@ func (w *WaylandWindow) handleEvent(obj uint32, opcode uint16, b []byte) {
 	switch {
 	case obj == wlDisplayID && opcode == wlDisplayEvError:
 		// object, code, message — фатальная ошибка протокола
-		_, off := binary.LittleEndian.Uint32(b[0:4]), 8
-		msg, _ := wlString(b, off)
+		msg, _ := wlString(b, 8)
 		fmt.Fprintf(os.Stderr, "wayland: protocol error: %s\n", msg)
 		w.closed.Store(true)
 
 	case obj == wlDisplayID && opcode == wlDisplayEvDeleteID:
-		// подтверждение удаления объекта — освобождать нечего (id не переиспользуем)
+		// Подтверждение удаления объекта: id не переиспользуем, но после него
+		// событий этого объекта уже не будет — снятый источник данных можно
+		// забыть.
+		if len(b) >= 4 {
+			w.retired.remove(binary.LittleEndian.Uint32(b[0:4]))
+		}
 
 	case obj == w.registryID && opcode == wlRegistryEvGlobal:
+		// name, interface(string), version. Обрезанное событие пропускаем:
+		// глобал без версии привязать всё равно нельзя.
+		if len(b) < 4 {
+			return
+		}
 		name := binary.LittleEndian.Uint32(b[0:4])
 		iface, off := wlString(b, 4)
+		if off+4 > len(b) {
+			return
+		}
 		version := binary.LittleEndian.Uint32(b[off : off+4])
 		switch iface {
 		case "wl_compositor":
@@ -919,10 +933,16 @@ func (w *WaylandWindow) handleEvent(obj uint32, opcode uint16, b []byte) {
 		w.registryGlobalRemove(b)
 
 	case obj == w.wmBaseID && opcode == xdgWmBaseEvPing:
+		if len(b) < 4 {
+			return
+		}
 		serial := binary.LittleEndian.Uint32(b[0:4])
 		w.send(newWlMsg(w.wmBaseID, xdgWmBasePong).putUint(serial), -1)
 
 	case obj == w.xdgSurfaceID && opcode == xdgSurfaceEvConfigure:
+		if len(b) < 4 {
+			return
+		}
 		serial := binary.LittleEndian.Uint32(b[0:4])
 		w.send(newWlMsg(w.xdgSurfaceID, xdgSurfaceAckConfigure).putUint(serial), -1)
 		w.configured = true
@@ -935,6 +955,10 @@ func (w *WaylandWindow) handleEvent(obj uint32, opcode uint16, b []byte) {
 		}
 
 	case obj == w.toplevelID && opcode == xdgToplevelEvConfigure:
+		// width, height, states(array).
+		if len(b) < 8 {
+			return
+		}
 		// Размер приходит в ПОВЕРХНОСТНЫХ единицах; движок считает в
 		// пикселях буфера, и на HiDPI это разные числа.
 		nw := w.fromSurface(int(int32(binary.LittleEndian.Uint32(b[0:4]))))
@@ -980,6 +1004,9 @@ func (w *WaylandWindow) handleEvent(obj uint32, opcode uint16, b []byte) {
 		}
 
 	case obj == w.seatID && opcode == wlSeatEvCapabilities:
+		if len(b) < 4 {
+			return
+		}
 		caps := binary.LittleEndian.Uint32(b[0:4])
 		if caps&seatCapPointer != 0 && w.pointerID == 0 {
 			w.pointerID = w.newID()
@@ -1047,6 +1074,16 @@ func (w *WaylandWindow) handleEvent(obj uint32, opcode uint16, b []byte) {
 		// События нашего источника перетаскивания (wayland_drag_linux.go).
 		w.handleDragSourceEvent(obj, opcode, b)
 
+	case opcode == wlDataSourceEvSend && w.retired.has(obj):
+		// send для источника, который мы уже заменили или уничтожили:
+		// компоновщик отправил его раньше, чем увидел наш destroy. Дескриптор
+		// всё равно пришёл — забираем и закрываем. Иначе он утекал, получатель
+		// висел на чтении до своего тайм-аута, а следующее событие с fd
+		// (keymap) получало бы этот, чужой.
+		if fd := w.takeFD(); fd >= 0 {
+			unix.Close(fd)
+		}
+
 	case w.isOfferObject(obj):
 		// wl_data_offer.offer(mime): фиксируем, что предложено.
 		if opcode == wlDataOfferEvOffer {
@@ -1106,6 +1143,9 @@ func (w *WaylandWindow) handlePointer(opcode uint16, b []byte) {
 	switch opcode {
 	case wlPointerEvEnter:
 		// serial, surface, x(fixed), y(fixed)
+		if len(b) < 16 {
+			return
+		}
 		w.ptrEnterSerial.Store(binary.LittleEndian.Uint32(b[0:4]))
 		w.inputSerial.Store(binary.LittleEndian.Uint32(b[0:4]))
 		surf := binary.LittleEndian.Uint32(b[4:8])
@@ -1139,6 +1179,9 @@ func (w *WaylandWindow) handlePointer(opcode uint16, b []byte) {
 		}
 	case wlPointerEvMotion:
 		// time, x(fixed), y(fixed)
+		if len(b) < 12 {
+			return
+		}
 		w.ptrX = w.fixedToPixels(binary.LittleEndian.Uint32(b[4:8]))
 		w.ptrY = w.fixedToPixels(binary.LittleEndian.Uint32(b[8:12]))
 		if w.ptrOnPopup {
@@ -1152,6 +1195,9 @@ func (w *WaylandWindow) handlePointer(opcode uint16, b []byte) {
 		}
 	case wlPointerEvButton:
 		// serial, time, button, state
+		if len(b) < 16 {
+			return
+		}
 		serial := binary.LittleEndian.Uint32(b[0:4])
 		btn := binary.LittleEndian.Uint32(b[8:12])
 		pressed := binary.LittleEndian.Uint32(b[12:16]) == 1
@@ -1191,6 +1237,9 @@ func (w *WaylandWindow) handlePointer(opcode uint16, b []byte) {
 	case wlPointerEvAxis:
 		// time, axis, value(wl_fixed 24.8): axis 0 = вертикаль, 1 = горизонталь;
 		// value>0 — вниз/вправо. Тачпады высокой точности шлют дробные значения.
+		if len(b) < 12 {
+			return
+		}
 		axis := binary.LittleEndian.Uint32(b[4:8])
 		val := int32(binary.LittleEndian.Uint32(b[8:12]))
 		if w.ptrOnPopup {
@@ -1267,14 +1316,19 @@ func (w *WaylandWindow) handlePointer(opcode uint16, b []byte) {
 func (w *WaylandWindow) handleKeyboard(opcode uint16, b []byte) {
 	switch opcode {
 	case wlKeyboardEvKeymap:
-		// format(uint32), fd(ancillary), size(uint32)
-		format := binary.LittleEndian.Uint32(b[0:4])
-		size := int(binary.LittleEndian.Uint32(b[4:8]))
+		// format(uint32), fd(ancillary), size(uint32). Дескриптор забираем
+		// первым делом: и обрезанное событие его принесло, а оставленный в
+		// очереди достался бы следующему событию с fd.
 		fd := w.takeFD()
 		if fd < 0 {
 			return
 		}
 		defer unix.Close(fd)
+		if len(b) < 8 {
+			return
+		}
+		format := binary.LittleEndian.Uint32(b[0:4])
+		size := int(binary.LittleEndian.Uint32(b[4:8]))
 		if format != 1 || size <= 0 { // 1 = xkb_v1 (текстовый)
 			return
 		}
@@ -1297,6 +1351,9 @@ func (w *WaylandWindow) handleKeyboard(opcode uint16, b []byte) {
 
 	case wlKeyboardEvModifiers:
 		// serial, depressed, latched, locked, group
+		if len(b) < 20 {
+			return
+		}
 		depressed := binary.LittleEndian.Uint32(b[4:8])
 		latched := binary.LittleEndian.Uint32(b[8:12])
 		locked := binary.LittleEndian.Uint32(b[12:16])
@@ -1307,6 +1364,9 @@ func (w *WaylandWindow) handleKeyboard(opcode uint16, b []byte) {
 
 	case wlKeyboardEvKey:
 		// serial, time, key, state
+		if len(b) < 16 {
+			return
+		}
 		w.inputSerial.Store(binary.LittleEndian.Uint32(b[0:4]))
 		key := uint32(binary.LittleEndian.Uint32(b[8:12]))
 		pressed := binary.LittleEndian.Uint32(b[12:16]) == 1
@@ -1336,6 +1396,9 @@ func (w *WaylandWindow) handleKeyboard(opcode uint16, b []byte) {
 
 	case wlKeyboardEvRepeatInfo:
 		// rate (кл/сек), delay (мс). rate == 0 — композитор выключил повтор.
+		if len(b) < 8 {
+			return
+		}
 		rate := int32(binary.LittleEndian.Uint32(b[0:4]))
 		delay := int32(binary.LittleEndian.Uint32(b[4:8]))
 		w.repeat.setInfo(rate, delay)
@@ -1439,6 +1502,8 @@ func (w *WaylandWindow) setupPool(width, height int) error {
 // Компоновщик показывает буфер как есть: после ресайза кадр старого размера
 // остаётся островом в новом окне. Поэтому при каждой смене размера пул
 // пересоздаётся — так под Wayland поступают все клиенты.
+//
+// Зовётся под blitMu (см. destroyPool).
 func (w *WaylandWindow) ensurePool(width, height int) error {
 	w.mu.Lock()
 	same := w.poolID != 0 && w.poolW == width && w.poolH == height && w.poolARGB == w.wantARGB()
@@ -1460,6 +1525,8 @@ func (w *WaylandWindow) ensurePool(width, height int) error {
 // нет. Ждать release при этом незачем: wl_buffer.destroy законен и для
 // занятого буфера, содержимое композитор уже скопировал или скопирует по
 // своим правилам.
+//
+// Зовётся под blitMu: munmap не должен пройти, пока блит пишет в эту память.
 func (w *WaylandWindow) destroyPool() {
 	w.mu.Lock()
 	poolID := w.poolID
@@ -1586,6 +1653,16 @@ func (w *WaylandWindow) BlitRGBADirty(img *image.RGBA, dirty image.Rectangle) {
 	if w.skipStaleFrame(b) {
 		return
 	}
+	// Весь блит — под одним замком с destroyPool: память пула не снимут, пока
+	// в неё пишут. Ожидание свободного буфера (до wlBufWaitTimeout) тоже
+	// внутри — Close подождёт не дольше одного кадра.
+	w.blitMu.Lock()
+	defer w.blitMu.Unlock()
+	if w.closed.Load() {
+		// Окно закрыли, пока ждали замок: пула уже нет, и заводить его
+		// заново (ensurePool) нельзя — освобождать его было бы некому.
+		return
+	}
 	// Кадр другого размера — это ресайз: пул перестраивается под него, и
 	// область рисуется целиком (в новых буферах нет ничего). То же, когда
 	// окно получило или потеряло скругление: формат буфера другой.
@@ -1683,8 +1760,11 @@ func (w *WaylandWindow) Close() {
 	w.closed.Store(true)
 	// Соединение закрываем ПОСЛЕ памяти: destroyPool ещё пишет в сокет
 	// (wl_buffer.destroy, wl_shm_pool.destroy), а Close по протоколу — это
-	// разрыв, после которого композитор объекты и так забудет.
+	// разрыв, после которого композитор объекты и так забудет. Под замком
+	// блита: кадр, который сейчас пишется в память пула, дописывается до munmap.
+	w.blitMu.Lock()
 	w.destroyPool()
+	w.blitMu.Unlock()
 	if w.conn != nil {
 		w.conn.Close()
 	}
@@ -2177,11 +2257,17 @@ func (w *WaylandWindow) handleDataDevice(opcode uint16, b []byte) {
 	switch opcode {
 	case wlDataDeviceEvDataOffer:
 		// new_id offer — компонент создаёт объект data_offer.
+		if len(b) < 4 {
+			return
+		}
 		id := binary.LittleEndian.Uint32(b[0:4])
 		w.offerSet(id, false)
 
 	case wlDataDeviceEvEnter:
 		// serial, surface, x(fixed), y(fixed), id(offer)
+		if len(b) < 20 {
+			return
+		}
 		w.dndSerial = binary.LittleEndian.Uint32(b[0:4])
 		w.dndX = w.fixedToPixels(binary.LittleEndian.Uint32(b[8:12]))
 		w.dndY = w.fixedToPixels(binary.LittleEndian.Uint32(b[12:16]))
@@ -2190,6 +2276,9 @@ func (w *WaylandWindow) handleDataDevice(opcode uint16, b []byte) {
 
 	case wlDataDeviceEvMotion:
 		// time, x(fixed), y(fixed)
+		if len(b) < 12 {
+			return
+		}
 		w.dndX = w.fixedToPixels(binary.LittleEndian.Uint32(b[4:8]))
 		w.dndY = w.fixedToPixels(binary.LittleEndian.Uint32(b[8:12]))
 		w.dndAnswer()

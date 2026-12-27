@@ -435,6 +435,8 @@ type Window struct {
 	// secondary — окно открыто через OpenWindow: его закрытие не завершает
 	// цикл событий процесса (secondaryMarker).
 	secondary bool
+	// life — кто открыл это окно и разобрано ли оно (multiwindow.go).
+	life childLife
 
 	// dockMgr — менеджер докинга, панели которого разрешено отрывать в отдельные
 	// нативные окна (EnableDockFloating). dockHost — установленный хост отрыва
@@ -623,6 +625,7 @@ func (win *Window) Close() {
 	win.closeRequested.Store(true)
 	win.releaseOwned()
 	win.native.Close()
+	win.childClosing() // окно из OpenWindow разбирает себя само (multiwindow.go)
 }
 
 // SetCornerRadius задаёт скругление углов нативного окна (0 = прямые).
@@ -1095,7 +1098,8 @@ func (win *Window) setupResizeClose() {
 			win.closeRequested.Store(true)
 			// Окна, которыми владеет это, — до уничтожения окна ОС (style.go).
 			win.releaseOwned()
-			return true // вопроса нет — закрываем, как и раньше
+			win.childClosing() // окно из OpenWindow разбирает себя само
+			return true        // вопроса нет — закрываем, как и раньше
 		}
 		// Закрытие средствами ОС (Alt+F4, панель задач): окну ОС отвечаем
 		// «пока нет», а вопрос задаём на горутине движка — там из хука можно
@@ -1136,6 +1140,12 @@ func (win *Window) adoptCreatedSize() {
 // resizeTo применяет новый размер окна ОС (физические пиксели): холст движка,
 // буфер кадра и границы корня. Выполняется на горутине движка.
 func (win *Window) resizeTo(newW, newH int) {
+	// Развёрнутое и полноэкранное окно ОС показывает с прямыми углами и без
+	// своей рамки, восстановленное — снова со скруглением: корпус обязан
+	// узнать об этом, иначе развёрнутое окно оставалось со скруглённым
+	// корпусом без контура (в углах — фон холста), а восстановленное из
+	// прямого — без рамки. Размер меняется при любом таком переходе.
+	defer win.syncSquareCorners()
 	if win.fitMode == FitScale {
 		win.handleFitResize(newW, newH)
 		return
@@ -1612,9 +1622,17 @@ func (s *surface) setupExposeRedraw() {
 		return
 	}
 	en.SetOnExpose(func(r image.Rectangle) {
+		// Замок — на всё время блита: насос кадров накладывает тайлы на этот
+		// же буфер на месте (applyFrame, под s.mu), а блит читает его на
+		// потоке окна. Со снятой под замком ссылкой чтение шло бы вперемешку
+		// с записью. Блит под замком никого не ждёт: бэкенд копирует точки и
+		// отдаёт их ОС, а держатели s.mu поток окна не ждут.
 		s.mu.Lock()
+		defer s.mu.Unlock()
 		cur := s.current
-		s.mu.Unlock()
+		if cur == nil {
+			return
+		}
 
 		r = r.Intersect(cur.Bounds())
 		if r.Empty() {

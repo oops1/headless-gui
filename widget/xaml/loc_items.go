@@ -152,9 +152,43 @@ func ownedLocItemCount(o *locOwner) int {
 	return n
 }
 
-// applyOwnedLocItems раскладывает переводы по строкам владельца.
-func applyOwnedLocItems(o *locOwner) {
-	applyLocItemsOf(o)
+// applyLocItemsOfSet раскладывает переводы по строкам владельцев из owners —
+// одним проходом по списку, сколько бы владельцев ни было.
+func applyLocItemsOfSet(owners map[*locOwner]bool) {
+	if len(owners) == 0 {
+		return
+	}
+	locItemsMu.Lock()
+	var targets []locItemTarget
+	for _, t := range locItems {
+		if t.owner != nil && owners[t.owner] {
+			targets = append(targets, t)
+		}
+	}
+	locItemsMu.Unlock()
+	for _, t := range targets {
+		t.apply(base.Tr(t.key))
+	}
+	if len(targets) > 0 {
+		base.NotifyUIChanged()
+	}
+}
+
+// removeLocItemsOf забывает строки владельцев из owners одним проходом.
+func removeLocItemsOf(owners map[*locOwner]bool) {
+	if len(owners) == 0 {
+		return
+	}
+	locItemsMu.Lock()
+	kept := locItems[:0]
+	for _, t := range locItems {
+		if t.owner == nil || !owners[t.owner] {
+			kept = append(kept, t)
+		}
+	}
+	clear(locItems[len(kept):]) // не держать замыкания снятых деревьев
+	locItems = kept
+	locItemsMu.Unlock()
 }
 
 // removeOwnedLocItems забывает строки владельца.

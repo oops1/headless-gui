@@ -3,6 +3,7 @@ package webstream
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"image"
@@ -637,13 +638,121 @@ func TestSnapshotPNG(t *testing.T) {
 	if img.Bounds().Dx() != 256 || img.Bounds().Dy() != 128 {
 		t.Fatalf("размер снимка: %v", img.Bounds())
 	}
-	b1, err := srv.snapshotPNG()
+	b1, err := srv.snapshotPNG(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	before := srv.Stats().Frames
-	b2, _ := srv.snapshotPNG()
+	b2, _ := srv.snapshotPNG(context.Background())
 	if srv.Stats().Frames == before && &b1[0] != &b2[0] {
 		t.Fatal("снимок закодирован заново без изменения кадра")
+	}
+}
+
+// ─── Смена размера, медленный зритель, лимит ───────────────────────────────
+
+// Кадр под другой размер холста пересоздаёт композит, а зрителям назначает
+// новое msgInit и полный кадр; тайл за краем композита рассылку не роняет.
+func TestResizeRebuildsComposite(t *testing.T) {
+	srv := New(engine.New(128, 128, 30))
+	c := &client{ch: make(chan outMsg, clientQueueSize)}
+	srv.mu.Lock()
+	srv.clients[nil] = c
+	if srv.resizeLocked(128, 128) || srv.resizeLocked(0, 0) {
+		t.Fatal("тот же или неуказанный размер принят за смену")
+	}
+	if !srv.resizeLocked(256, 64) {
+		t.Fatal("смена размера не замечена")
+	}
+	// Тайл старой сетки: частично и целиком за новым краем.
+	data := bytes.Repeat([]byte{9}, 64*64*4)
+	srv.applyTile(output.DirtyTile{X: 224, Y: 32, W: 64, H: 64, Data: data})
+	srv.applyTile(output.DirtyTile{X: 0, Y: 64, W: 64, H: 64, Data: data})
+	srv.applyTile(output.DirtyTile{X: -8, Y: -8, W: 64, H: 64, Data: data[:16]})
+	inside := srv.composite.Pix[srv.composite.PixOffset(255, 63)]
+	outside := srv.composite.Pix[srv.composite.PixOffset(223, 63)]
+	srv.mu.Unlock()
+	if inside != 9 || outside != 0 {
+		t.Fatalf("тайл обрезан неверно: внутри %d, слева от него %d", inside, outside)
+	}
+	if w, h := srv.size(); w != 256 || h != 64 {
+		t.Fatalf("размер после смены %dx%d", w, h)
+	}
+	if !c.needKF || !c.needInit {
+		t.Fatal("зрителю не назначены msgInit и полный кадр")
+	}
+	srv.sendKeyframes()
+	first, second := <-c.ch, <-c.ch
+	if first.data[0] != msgInit || binary.BigEndian.Uint16(first.data[1:]) != 256 ||
+		binary.BigEndian.Uint16(first.data[3:]) != 64 {
+		t.Fatalf("первым ушло не msgInit нового размера: % x", first.data[:5])
+	}
+	if second.data[0] != msgTiles {
+		t.Fatalf("вторым ушёл не полный кадр: %#x", second.data[0])
+	}
+	if c.needKF || c.needInit {
+		t.Fatal("флаги зрителя не сняты после досылки")
+	}
+}
+
+// Зрителю с полной очередью полный кадр отдать некуда — и кодировать его
+// незачем: иначе один вставший клиент заставлял бы паковать весь экран на
+// каждом кадре.
+func TestSlowClientDoesNotEncodeKeyframe(t *testing.T) {
+	srv := New(engine.New(128, 128, 30))
+	c := &client{ch: make(chan outMsg, 1), needKF: true}
+	c.ch <- outMsg{}
+	srv.mu.Lock()
+	srv.clients[nil] = c
+	srv.mu.Unlock()
+	srv.sendKeyframes()
+	srv.mu.Lock()
+	encoded := srv.kfMsg != nil
+	srv.mu.Unlock()
+	if encoded {
+		t.Fatal("полный кадр закодирован, хотя принять его некому")
+	}
+	<-c.ch // место появилось — кадр уходит
+	srv.sendKeyframes()
+	if len(c.ch) != 1 || c.needKF {
+		t.Fatal("полный кадр не дослан после освобождения очереди")
+	}
+}
+
+// Рукопожатие в пути занимает место: параллельные подключения не проходят
+// проверку лимита все разом.
+func TestMaxClientsCountsPendingHandshakes(t *testing.T) {
+	srv, hs, _ := newTestServer(t, Options{MaxClients: 1})
+	srv.mu.Lock()
+	srv.pending = 1
+	srv.mu.Unlock()
+	if _, status := handshake(t, hs.URL, dialOpts{}); !strings.Contains(status, "503") {
+		t.Fatalf("подключение сверх брони: %q", status)
+	}
+	srv.mu.Lock()
+	srv.pending = 0
+	srv.mu.Unlock()
+	ws := dialWS(t, hs.URL)
+	defer ws.c.Close()
+	ws.read(t)
+	waitViewers(t, srv, 1, time.Second)
+	srv.mu.Lock()
+	pending := srv.pending
+	srv.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("бронь не снята после подключения: %d", pending)
+	}
+}
+
+// Отменённый запрос снимка не ждёт кодировщик.
+func TestSnapshotPNG_Cancelled(t *testing.T) {
+	srv := New(engine.New(64, 64, 30))
+	for i := 0; i < maxSnapshotJobs; i++ {
+		srv.snapSem <- struct{}{}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := srv.snapshotPNG(ctx); err == nil {
+		t.Fatal("отменённый запрос дождался кодировщика")
 	}
 }

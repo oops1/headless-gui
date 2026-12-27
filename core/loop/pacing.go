@@ -103,8 +103,9 @@ func (l *Loop) RequestFrame() {
 // рисовались бы до его следующего запроса. fn зовётся на горутине цикла, без
 // замков цикла, не чаще раза за интервал кадров, пока повреждение есть, а
 // кадр не запрошен; потребитель отвечает RequestFrame, когда готов принять
-// кадр (сразу или позже — напоминание повторится). При тикерном темпе fn не
-// зовётся: кадры идут сами.
+// кадр (сразу или позже — напоминание повторится). О повреждении, которое
+// заявил отложенный вызов (Post: ввод, наведение), fn говорит сразу после
+// него, не дожидаясь тика. При тикерном темпе fn не зовётся: кадры идут сами.
 func (l *Loop) SetOnFrameNeeded(fn func()) {
 	if fn == nil {
 		l.onFrameNeeded.Store(nil)
@@ -113,18 +114,81 @@ func (l *Loop) SetOnFrameNeeded(fn func()) {
 	l.onFrameNeeded.Store(&fn)
 }
 
+// neededNote — о чём потребителю уже сказано «есть что рисовать»: поколение
+// инвалидации и момент. По нему вызов не повторяется чаще раза за интервал
+// кадров, откуда бы он ни шёл — с тика или сразу после отложенных вызовов.
+// Только горутина цикла.
+type neededNote struct {
+	gen uint64
+	at  time.Time
+	// afterPost — сказано сразу после отложенных вызовов, а не с тика.
+	afterPost bool
+}
+
+// recent — сказано после отложенных вызовов меньше интервала кадров назад.
+// Слово с тика в счёт не идёт: тики и так идут раз в интервал, а сравнение
+// двух соседних по часам гасило бы каждое второе напоминание.
+func (n *neededNote) recent(now time.Time, interval time.Duration) bool {
+	return n.afterPost && now.Sub(n.at) < interval
+}
+
 // noteFrameNeeded зовёт вызов «есть что рисовать», если кадр нужен и не
 // запрошен. lastGen — поколение инвалидации последнего нарисованного кадра.
-// Только горутина цикла, внешний темп.
-func (l *Loop) noteFrameNeeded(lastGen uint64, interval time.Duration) {
+// Только горутина цикла, внешний темп, тик.
+//
+// О поколении, про которое только что сказано после отложенных вызовов
+// (noteFrameNeededAfterPost), тик второй раз не говорит: напоминание придёт
+// со следующим тиком, если кадр так и не запрошен.
+func (l *Loop) noteFrameNeeded(lastGen uint64, interval time.Duration, told *neededNote) {
 	fn := l.onFrameNeeded.Load()
 	if fn == nil || l.frameWanted.Load() {
 		return
 	}
-	if l.invGen.Load() == lastGen && !l.host.FullFramePending() && !l.host.AnimationNeeded(interval) {
+	gen := l.invGen.Load()
+	if gen == lastGen && !l.host.FullFramePending() && !l.host.AnimationNeeded(interval) {
 		return
 	}
+	now := time.Now()
+	if told.gen == gen && told.recent(now, interval) {
+		return
+	}
+	*told = neededNote{gen: gen, at: now}
 	l.host.GuardCall("FrameNeeded", *fn)
+}
+
+// noteFrameNeededAfterPost — то же сразу после отложенных вызовов (ветка
+// пробуждения): ввод заявил повреждение, и ждать с этим тика незачем.
+//
+// Строже тика в двух вещах. Повод — только сдвиг поколения или полный кадр:
+// AnimationNeeded здесь не спрашивается (у него есть побочное действие —
+// повреждение ради каретки, и его дело — тик). И не чаще раза за интервал
+// кадров, каким бы ни было поколение: мышь будит цикл сотни раз в секунду, и
+// вызов на каждое событие был бы работой потребителя впустую; несказанное
+// здесь скажет тик.
+//
+// Потребитель вправе звать RequestFrame прямо из fn: это флаг и ещё одно
+// пробуждение, следующий проход заберёт запрос и нарисует кадр.
+func (l *Loop) noteFrameNeededAfterPost(lastGen uint64, interval time.Duration, told *neededNote) {
+	fn := l.onFrameNeeded.Load()
+	if fn == nil || l.frameWanted.Load() {
+		return
+	}
+	gen := l.invGen.Load()
+	if gen == lastGen && !l.host.FullFramePending() {
+		return
+	}
+	now := time.Now()
+	if told.recent(now, interval) {
+		return
+	}
+	*told = neededNote{gen: gen, at: now, afterPost: true}
+	l.host.GuardCall("FrameNeeded", *fn)
+}
+
+// damagePending — заявленное повреждение, которое ещё не забрал ни один кадр.
+func (l *Loop) damagePending() bool {
+	union, all := l.PeekDamage()
+	return all || !union.Empty()
 }
 
 // takeFrameRequest забирает запрос кадра, если он был.
