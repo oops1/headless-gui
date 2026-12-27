@@ -1222,8 +1222,8 @@ type uiaBridge struct {
 	// (raise), а Stop перед отключением провайдеров берёт и отпускает Lock —
 	// дожидается события, которое уже в пути. На вызовах в движок не держится.
 	evMu sync.RWMutex
-	// stopWork — отключение провайдеров, ушедшее из Stop в свою горутину
-	// (см. Stop). Ждут его только тесты.
+	// stopWork — отключение провайдеров и отпускание элементов, ушедшие из
+	// Stop в свои горутины (см. Stop). Ждут его только тесты.
 	stopWork sync.WaitGroup
 
 	notifier uint64
@@ -1319,19 +1319,24 @@ const uiaEventBarrierWait = 2 * time.Second
 // (wait == false, Stop последнего моста) его нет вовсе — одна попытка: UIA,
 // поднимая событие подписанному клиенту, ждёт поток окна, и Stop при живом
 // окне простаивал бы весь срок впустую. Память от исхода не страдает: на время
-// события элемент держит ссылка самого raise. Цена несостоявшегося барьера —
-// событие по уже отключённому провайдеру: взятую на нём ссылку UIA не
-// возвращает, и элемент (сотни байт) остаётся записанным до конца процесса;
-// не больше одного на Stop.
-func (b *uiaBridge) eventBarrier(wait bool) {
+// события элемент держит ссылка самого raise.
+//
+// false — барьер не состоялся: событие ещё в пути и дойдёт до UIA по уже
+// отключённому провайдеру. Взятую на таком провайдере ссылку UIA сама не
+// возвращает — элемент остался бы записанным до конца процесса. Поэтому raise,
+// увидев после события снятый мост, отключает провайдер ещё раз (ссылка
+// возвращается), а Stop до конца события элементы не отвязывает: отключению
+// нужен элемент, который ещё опознаётся (uiaAttached).
+func (b *uiaBridge) eventBarrier(wait bool) bool {
 	deadline := time.Now().Add(uiaEventBarrierWait)
 	for !b.evMu.TryLock() {
 		if !wait || time.Now().After(deadline) {
-			return
+			return false
 		}
 		time.Sleep(time.Millisecond)
 	}
 	b.evMu.Unlock() // пустая секция — это и есть барьер
+	return true
 }
 
 // raise поднимает событие UIA по элементу e вызовом fn — под барьером событий:
@@ -1354,6 +1359,13 @@ func (b *uiaBridge) raise(e *uiaElement, fn func(provider uintptr)) bool {
 	}
 	defer e.unref()
 	fn(e.simplePtr())
+	if b.stopped.Load() && uiaCore.Load() == nil {
+		// Stop обогнал событие: оно могло дойти до UIA после отключения
+		// провайдера (см. eventBarrier). Повторное отключение возвращает взятую
+		// событием ссылку; если Stop до своего отключения ещё не дошёл — оно
+		// лишнее, но безвредное. Элемент ещё не отвязан: Stop ждёт этот RLock.
+		uiaDisconnectOne(e.simplePtr())
+	}
 	return true
 }
 
@@ -1413,9 +1425,7 @@ func (b *uiaBridge) Stop() {
 
 		// Порядок «дождаться события → отключить → отпустить». Замок моста на
 		// время отключения не держится — провайдеры его берут.
-		finish := func(wait bool) {
-			b.eventBarrier(wait)
-			uiaDisconnect(providers, last)
+		release := func() {
 			b.mu.Lock()
 			elems := b.elems // вся карта, что бы в ней ни оказалось
 			b.elems = nil
@@ -1423,6 +1433,24 @@ func (b *uiaBridge) Stop() {
 			for _, e := range elems {
 				e.orphan()
 			}
+		}
+		finish := func(wait bool) {
+			passed := b.eventBarrier(wait)
+			uiaDisconnect(providers, last)
+			if passed {
+				release()
+				return
+			}
+			// Событие ещё в пути: отпускание элементов ждёт его в своей
+			// горутине — raise после события отключит свой провайдер ещё раз,
+			// а для этого элемент должен быть привязан (см. eventBarrier).
+			b.stopWork.Add(1)
+			go func() {
+				defer b.stopWork.Done()
+				b.evMu.Lock()
+				b.evMu.Unlock()
+				release()
+			}()
 		}
 		if last || len(providers) == 0 {
 			finish(false)

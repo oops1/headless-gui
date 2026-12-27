@@ -566,3 +566,66 @@ func TestUIALifetime_AttachedAnswersDuringDisconnect(t *testing.T) {
 		t.Error("снятый мост пересобрал снимок семантики")
 	}
 }
+
+// Событие, которое Stop последнего моста застал в пути и не дождался (поток
+// окна не ждёт): оно доходит до UIA по уже отключённому провайдеру. raise
+// после события отключает провайдер ещё раз — пока элемент привязан к мосту, —
+// и ссылка, взятая событием, возвращается: в реестре ничего не остаётся.
+func TestUIALifetime_LateEventIsDisconnectedAgain(t *testing.T) {
+	base := uiaObjectCount()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var taken atomic.Uintptr
+	raiseCounter(t, func(p uintptr) {
+		close(entered)
+		<-release
+		comCall(p, slotAddRef) // UIA, принявшая событие
+		taken.Store(p)
+	})
+	var all, again atomic.Int32
+	var b *uiaBridge
+	isolateUIAStop(t, func(p uintptr) {
+		// Как UIA: отключение возвращает ссылку, взятую событием, — но только
+		// у элемента, который ещё опознаётся.
+		e := uiaLookup(p)
+		if e == nil || e.b.Load() != b {
+			t.Errorf("повторное отключение по отвязанному элементу (%#x)", p)
+			return
+		}
+		again.Add(1)
+		if taken.CompareAndSwap(p, 0) {
+			comCall(p, slotRelease)
+		}
+	}, func() { all.Add(1) })
+	b = lifetimeBridge(t, 0x7601, true)
+	e := b.element(b.current().id(1))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.raise(e, func(p uintptr) { uiaRaiseEvent(p, uiaEventFocusChanged) })
+	}()
+	<-entered
+	t0 := time.Now()
+	b.Stop() // последний мост: на месте и без ожидания события
+	if d := time.Since(t0); d > time.Second {
+		t.Errorf("Stop ждал событие в пути: %v", d)
+	}
+	if all.Load() != 1 {
+		t.Fatalf("отключений всего процесса %d, ждал 1", all.Load())
+	}
+	if e.b.Load() != b || uiaLookup(e.simplePtr()) != e {
+		t.Fatal("элемент отвязан, не дождавшись события в пути")
+	}
+	close(release)
+	<-done
+	b.stopWork.Wait()
+	if again.Load() != 1 {
+		t.Errorf("повторных отключений %d, ждал 1", again.Load())
+	}
+	if e.b.Load() != nil || e.refs.Load() != 0 {
+		t.Errorf("элемент после события: привязан=%v refs=%d", e.b.Load() != nil, e.refs.Load())
+	}
+	if got := uiaObjectCount(); got != base {
+		t.Errorf("записей в реестре указателей %d, до моста было %d", got, base)
+	}
+}
