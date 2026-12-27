@@ -181,8 +181,10 @@ func TestOpenWindow_ChildDisposedOnClose(t *testing.T) {
 			childEng.Start()
 			child := New(childEng, "второе")
 			child.SetTextQualityFromSystem(true)
-			if !child.SetOwner(main) {
-				t.Fatal("SetOwner до OpenWindow отклонён")
+			// На macOS владельца до показа окна не запоминают (styleBeforeRun);
+			// разборка закрытого окна от этого не зависит.
+			if got, want := child.SetOwner(main), styleBeforeRun(); got != want {
+				t.Fatalf("SetOwner до OpenWindow = %v, ждал %v", got, want)
 			}
 			if err := main.OpenWindow(child); err != nil {
 				t.Fatalf("OpenWindow: %v", err)
