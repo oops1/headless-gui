@@ -360,7 +360,8 @@ func TestUIALifetime_NoEventsAfterStop(t *testing.T) {
 				t.Errorf("событие поднято по элементу без ссылки на время вызова (%#x)", p)
 			}
 		})
-		isolateUIAStop(t, func(uintptr) {}, func() {})
+		var disconnects atomic.Int32
+		isolateUIAStop(t, func(uintptr) { disconnects.Add(1) }, func() { disconnects.Add(1) })
 		b := lifetimeBridge(t, 0x7401, last)
 		held := b.element(b.current().id(1))
 		comCall(held.simplePtr(), slotAddRef)
@@ -376,6 +377,11 @@ func TestUIALifetime_NoEventsAfterStop(t *testing.T) {
 		}
 		if held.refs.Load() != 2 {
 			t.Errorf("подъём событий оставил ссылки: %d, ждал 2", held.refs.Load())
+		}
+		// Повторное отключение после события — только у снятого моста: у живого
+		// оно отнимало бы элементы у клиента на каждом событии.
+		if n := disconnects.Load(); n != 0 {
+			t.Fatalf("событие живого моста отключило провайдеры: %d", n)
 		}
 
 		b.Stop()
@@ -574,6 +580,9 @@ func TestUIALifetime_AttachedAnswersDuringDisconnect(t *testing.T) {
 func TestUIALifetime_LateEventIsDisconnectedAgain(t *testing.T) {
 	base := uiaObjectCount()
 	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(free) // при отказе теста событие не остаётся висеть с RLock
 	var taken atomic.Uintptr
 	raiseCounter(t, func(p uintptr) {
 		close(entered)
@@ -613,10 +622,11 @@ func TestUIALifetime_LateEventIsDisconnectedAgain(t *testing.T) {
 	if all.Load() != 1 {
 		t.Fatalf("отключений всего процесса %d, ждал 1", all.Load())
 	}
+	time.Sleep(20 * time.Millisecond) // горутине отвязки — время ошибиться
 	if e.b.Load() != b || uiaLookup(e.simplePtr()) != e {
 		t.Fatal("элемент отвязан, не дождавшись события в пути")
 	}
-	close(release)
+	free()
 	<-done
 	b.stopWork.Wait()
 	if again.Load() != 1 {
@@ -624,6 +634,63 @@ func TestUIALifetime_LateEventIsDisconnectedAgain(t *testing.T) {
 	}
 	if e.b.Load() != nil || e.refs.Load() != 0 {
 		t.Errorf("элемент после события: привязан=%v refs=%d", e.b.Load() != nil, e.refs.Load())
+	}
+	if got := uiaObjectCount(); got != base {
+		t.Errorf("записей в реестре указателей %d, до моста было %d", got, base)
+	}
+}
+
+// Не последний мост, событие в пути дольше срока барьера: отключение идёт, не
+// дождавшись, но элементы отвязываются только после события — и провайдер
+// события отключается ещё раз.
+func TestUIALifetime_BarrierDeadlineExpired(t *testing.T) {
+	base := uiaObjectCount()
+	prevWait := uiaEventBarrierWait
+	uiaEventBarrierWait = 30 * time.Millisecond
+	t.Cleanup(func() { uiaEventBarrierWait = prevWait })
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(free)
+	raiseCounter(t, func(uintptr) {
+		close(entered)
+		<-release
+	})
+	var disconnects atomic.Int32
+	isolateUIAStop(t, func(uintptr) { disconnects.Add(1) }, func() { t.Error("отключены провайдеры всего процесса") })
+	b := lifetimeBridge(t, 0x7701, false)
+	e := b.element(b.current().id(1))
+	b.mu.RLock()
+	total := int32(len(b.elems))
+	b.mu.RUnlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.raise(e, func(p uintptr) { uiaRaiseEvent(p, uiaEventFocusChanged) })
+	}()
+	<-entered
+	b.Stop()
+	deadline := time.Now().Add(5 * time.Second)
+	for disconnects.Load() < total {
+		if time.Now().After(deadline) {
+			t.Fatalf("по истечении срока отключено %d из %d", disconnects.Load(), total)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if e.b.Load() != b || uiaLookup(e.simplePtr()) != e {
+		t.Fatal("элемент отвязан, не дождавшись события в пути")
+	}
+	free()
+	<-done
+	b.stopWork.Wait()
+	if n := disconnects.Load(); n != total+1 {
+		t.Errorf("отключений %d, ждал %d (все и одно повторное)", n, total+1)
+	}
+	if e.b.Load() != nil {
+		t.Error("после события элемент не отвязан")
 	}
 	if got := uiaObjectCount(); got != base {
 		t.Errorf("записей в реестре указателей %d, до моста было %d", got, base)
